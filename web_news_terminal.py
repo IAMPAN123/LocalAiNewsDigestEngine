@@ -5,7 +5,7 @@ import hashlib
 import textwrap
 from difflib import SequenceMatcher
 from urllib.parse import urljoin, urlparse, urlunparse
-
+from langdetect import detect, LangDetectException
 from bs4 import BeautifulSoup
 import trafilatura
 from openai import OpenAI
@@ -20,6 +20,11 @@ DB_FILE = "seen_articles.db"
 JS_DELAY_MS = 3000
 MIN_ARTICLE_LENGTH = 300
 TARGET_ARTICLES = 5  # Number of NEW articles to summarize per run
+TARGET_LANG_CODES = {
+    "English": {"en"},
+    "Malay (Bahasa Melayu)": {"ms", "id"},
+    "Simplified Chinese": {"zh-cn", "zh-tw"},
+}
 
 client = OpenAI(
     base_url="http://localhost:11434/v1",
@@ -141,7 +146,7 @@ def login_and_save_cookies(login_url: str):
     print(f"Session cookies saved to {AUTH_STATE_FILE}.\n")
 
 # =====================================================================
-# IMPROVED ARTICLE LINK DISCOVERY
+# ARTICLE LINK DISCOVERY
 # =====================================================================
 def discover_article_links(page, base_url: str) -> list:
     print(f"Loading homepage: {base_url}...")
@@ -249,22 +254,94 @@ def fetch_and_validate_article(page, url: str) -> tuple[str | None, str | None]:
 # =====================================================================
 # LOCAL AI SUMMARIZATION
 # =====================================================================
-def summarize_text(text: str) -> str:
+def is_correct_language(text: str, target_language: str) -> bool:
+    """Checks if the generated summary matches the user's selected language."""
+    if not text or len(text.strip()) < 20:
+        return True
+
+    # Fast, reliable check for Chinese characters
+    if "Chinese" in target_language:
+        cjk_chars = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
+        return (cjk_chars / max(len(text), 1)) > 0.3
+
+    try:
+        detected = detect(text)
+        return detected in TARGET_LANG_CODES.get(target_language, {"en"})
+    except LangDetectException:
+        return True
+
+def summarize_text(text: str, language: str = "English", max_words: int = 100) -> str:
+    unit = "characters" if "Chinese" in language else "words"
+    system_prompt = (
+        f"You are a concise news summarizer. "
+        f"You MUST write your entire response strictly in {language}. "
+        f"Summarize the article using a maximum of {max_words} {unit}. "
+        f"Use plain sentences without markdown, bullet points, or asterisks. "
+        f"If the original article is already shorter than {max_words} {unit}, do not make it longer. "
+        f"Only include facts present in the provided text."
+    )
+
+    user_prompt = (
+        f"Article:\n{text[:4000]}\n\n"
+        f"IMPORTANT: Write the summary above strictly in {language} "
+        f"(maximum {max_words} {unit}). Do not use the original language if it is not {language}."
+    )
+
     try:
         response = client.chat.completions.create(
             model=LOCAL_MODEL,
             messages=[
-                {
-                    "role": "system",
-                    "content": "You are a concise news summarizer. Summarize the article in 3 to 4 plain sentences without markdown or asterisks. Only use facts from the provided text."
-                },
-                {"role": "user", "content": f"Summarize this:\n\n{text[:4000]}"}
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
             ],
-            temperature=0.2
+            temperature=0.1
         )
-        return response.choices[0].message.content
+        summary = response.choices[0].message.content.strip()
+
+        # Verify output language; if the model drifted, force a translation-only pass
+        if not is_correct_language(summary, language):
+            print(f"      [!] Language mismatch detected. Translating summary to {language}...")
+            fix_response = client.chat.completions.create(
+                model=LOCAL_MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": f"You are a translator. Translate the user's text into {language}. Output ONLY the translated text with no extra commentary or markdown."
+                    },
+                    {"role": "user", "content": summary}
+                ],
+                temperature=0.0
+            )
+            summary = fix_response.choices[0].message.content.strip()
+
+        return summary
     except Exception as e:
         return f"Summarization failed: {e}"
+
+def get_summary_preferences() -> tuple[str, int]:
+    """Prompts the user to choose the summary language and maximum word count."""
+    print("\nSelect summarization language:")
+    print("1. English (default)")
+    print("2. Malay (Bahasa Melayu)")
+    print("3. Chinese (Simplified)")
+    lang_choice = input("Choice (1-3): ").strip()
+
+    language_map = {
+        "1": "English",
+        "2": "Malay (Bahasa Melayu)",
+        "3": "Simplified Chinese",
+    }
+    language = language_map.get(lang_choice, "English")
+
+    max_words_input = input("Enter maximum summary length in words (default 100): ").strip()
+    try:
+        max_words = int(max_words_input)
+        if max_words <= 0:
+            max_words = 100
+    except ValueError:
+        max_words = 100
+
+    return language, max_words
 
 # =====================================================================
 # MAIN CLI LOOP
@@ -274,9 +351,9 @@ def main():
     print("=" * 65)
     print(" LOCAL AI DIRECT WEB NEWS SCRAPER & SUMMARIZER")
     print("=" * 65)
-    print("1. Scrape & summarize a news website (Headless)")
+    print("1. Scrape & summarize a news website")
     print("2. Scrape & summarize with visible browser (Better for NYT / strict sites)")
-    print("3. Log in to a subscription site (e.g., MalaysiaKini, NYT)")
+    print("3. Enter URL to log in")
     choice = input("\nSelect an option (1, 2, or 3): ").strip()
 
     if choice == "3":
@@ -290,6 +367,10 @@ def main():
     if not site_url:
         print("No URL provided. Exiting.")
         return
+
+    # Ask for language and word limit before scraping
+    language, max_words = get_summary_preferences()
+    print(f"\nSettings -> Language: {language} | Max Length: {max_words}\n")
 
     with sync_playwright() as p:
         browser, context = create_browser_context(p, headless=headless_mode)
