@@ -1,2 +1,3 @@
 *.db
 auth_state.json
+sources.json
