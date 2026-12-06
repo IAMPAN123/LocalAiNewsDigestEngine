@@ -34,7 +34,7 @@ SOURCES_FILE = "sources.json"
 
 JS_DELAY_MS = 3000
 MIN_ARTICLE_LENGTH = 300
-TARGET_ARTICLES_PER_SOURCE = 5      # Number of NEW articles to fetch per source
+HOMEPAGE_SCROLL_COUNT = 3
 MAX_CHUNK_CHARS = 3500              # Safe chunk size for small local LLM context windows
 EMBED_CLUSTER_THRESHOLD = 0.28      # Cosine distance threshold (lower = stricter clusters)
 TFIDF_CLUSTER_THRESHOLD = 0.75
@@ -233,11 +233,24 @@ def login_and_save_cookies(login_url: str):
 # =====================================================================
 # ARTICLE LINK DISCOVERY & EXTRACTION
 # =====================================================================
+URL_DATE_REGEX = re.compile(r"/(202\d)[/-](\d{2})[/-](\d{2})(?:/|$|-)")
+
+def url_has_older_date(url: str, today_str: str) -> bool:
+    """Returns True if the URL explicitly contains a date that is not today."""
+    match = URL_DATE_REGEX.search(url)
+    if not match:
+        return False
+    url_date = f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+    return url_date != today_str
+
 def discover_article_links(page, base_url: str) -> list:
     print(f"Loading homepage: {base_url}...")
     try:
         page.goto(base_url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(JS_DELAY_MS)
+        for _ in range(HOMEPAGE_SCROLL_COUNT):
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            page.wait_for_timeout(1200)
     except PlaywrightTimeout:
         print("Warning: Homepage load timed out, attempting to parse loaded HTML anyway...")
 
@@ -307,19 +320,19 @@ def clean_extracted_text(text: str) -> str:
         lines.append(stripped)
     return "\n\n".join(lines)
 
-def fetch_and_validate_article(page, url: str) -> tuple[str | None, str | None]:
+def fetch_and_validate_article(page, url: str) -> tuple[str | None, str | None, str | None]:
     expected_domain = urlparse(url).netloc.lower().replace("www.", "")
 
     try:
         response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
     except PlaywrightTimeout:
-        return None, "Page timed out while loading."
+        return None, None, "Page timed out while loading."
     except Exception as e:
-        return None, f"Navigation failed: {e}"
+        return None, None, f"Navigation failed: {e}"
 
     if not response or response.status >= 400:
         status = response.status if response else "No response"
-        return None, f"HTTP Error {status}."
+        return None, None, f"HTTP Error {status}."
 
     try:
         page.wait_for_load_state("networkidle", timeout=8000)
@@ -329,7 +342,7 @@ def fetch_and_validate_article(page, url: str) -> tuple[str | None, str | None]:
 
     final_domain = urlparse(page.url).netloc.lower().replace("www.", "")
     if expected_domain not in final_domain and final_domain not in expected_domain:
-        return None, f"Unexpected redirect to different domain ({final_domain})."
+        return None, None, f"Unexpected redirect to different domain ({final_domain})."
 
     html = page.content()
     extracted = trafilatura.extract(
@@ -341,39 +354,52 @@ def fetch_and_validate_article(page, url: str) -> tuple[str | None, str | None]:
     )
 
     if not extracted or len(extracted.strip()) < MIN_ARTICLE_LENGTH:
-        return None, "Extracted text is empty or too short (likely blocked or failed to render)."
+        return None, None, "Extracted text is empty or too short (likely blocked or failed to render)."
 
     lower_text = extracted.lower()
     for indicator in BAD_CONTENT_INDICATORS:
         if indicator in lower_text and len(extracted) < 1200:
-            return None, f"Paywall or block detected ('{indicator}'). Try logging in first."
+            return None, None, f"Paywall or block detected ('{indicator}'). Try logging in first."
 
-    return clean_extracted_text(extracted), None
+    # Extract publication date (YYYY-MM-DD) from HTML metadata
+    meta = trafilatura.extract_metadata(html, default_url=url)
+    pub_date = meta.date if (meta and meta.date) else None
+
+    return clean_extracted_text(extracted), pub_date, None
 
 def collect_articles_from_sources(conn, sources: list[dict], headless: bool) -> list[dict]:
-    """Scrapes up to TARGET_ARTICLES_PER_SOURCE new articles from each configured source."""
+    """Scrapes ALL new articles published today from each configured source."""
+    today_str = datetime.now().strftime("%Y-%m-%d")
     collected = []
+
     with sync_playwright() as p:
         browser, context = create_browser_context(p, headless=headless)
         page = context.new_page()
 
         for src in sources:
-            print(f"\n>>> Source: {src['name']} [{src['treatment'].upper()}]")
+            print(f"\n>>> Source: {src['name']} [{src['treatment'].upper()}] (Target Date: {today_str})")
             links = discover_article_links(page, src["url"])
             if not links:
                 print("    No article links found.")
                 continue
 
+            print(f"    Scanning {len(links)} candidate link(s) for articles published on {today_str}...")
             count = 0
+
             for url, title_guess in links:
-                if count >= TARGET_ARTICLES_PER_SOURCE:
-                    break
+                # Fast pre-filter: skip URLs that clearly belong to an earlier date
+                if url_has_older_date(url, today_str):
+                    continue
 
                 if is_duplicate(conn, url, title=title_guess):
                     continue
 
-                article_text, error = fetch_and_validate_article(page, url)
+                article_text, pub_date, error = fetch_and_validate_article(page, url)
                 if error:
+                    continue
+
+                # Keep only articles published on the day of the session
+                if pub_date != today_str:
                     continue
 
                 page_title = title_guess or page.title() or "Untitled Article"
@@ -386,10 +412,13 @@ def collect_articles_from_sources(conn, sources: list[dict], headless: bool) -> 
                     "treatment": src["treatment"],
                     "title": page_title,
                     "url": url,
+                    "pub_date": pub_date,
                     "content": article_text,
                 })
                 count += 1
-                print(f"    Collected [{count}/{TARGET_ARTICLES_PER_SOURCE}]: {page_title[:70]}")
+                print(f"    Collected [{count}] ({pub_date}): {page_title[:65]}")
+
+            print(f"    Finished {src['name']}: {count} article(s) collected for {today_str}.")
 
         browser.close()
     return collected
@@ -406,10 +435,6 @@ def get_multilingual_embeddings(texts: list[str]) -> np.ndarray:
     return normalize(np.array(vectors, dtype=np.float32))
 
 def verify_same_event(article_a: dict, article_b: dict) -> bool:
-    """
-    Uses the local LLM as a fast YES/NO gate to confirm two articles
-    cover the same specific news event (works across English, Malay, and Chinese).
-    """
     prompt = (
         f"Article 1:\nTitle: {article_a['title']}\nLead: {article_a['content'][:350]}\n\n"
         f"Article 2:\nTitle: {article_b['title']}\nLead: {article_b['content'][:350]}\n\n"
@@ -435,11 +460,6 @@ def verify_same_event(article_a: dict, article_b: dict) -> bool:
 
 
 def run_clustering_with_evaluation(articles: list[dict]) -> dict[int, list[dict]]:
-    """
-    Stage 1: Clusters articles using lead-focused multilingual embeddings (complete linkage)
-             and compares against a TF-IDF baseline.
-    Stage 2: Verifies multi-article clusters with the local LLM to eliminate false merges.
-    """
     n = len(articles)
     if n == 0:
         return {}
