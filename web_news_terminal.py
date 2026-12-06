@@ -36,7 +36,7 @@ JS_DELAY_MS = 3000
 MIN_ARTICLE_LENGTH = 300
 TARGET_ARTICLES_PER_SOURCE = 5      # Number of NEW articles to fetch per source
 MAX_CHUNK_CHARS = 3500              # Safe chunk size for small local LLM context windows
-EMBED_CLUSTER_THRESHOLD = 0.45      # Cosine distance threshold (lower = stricter clusters)
+EMBED_CLUSTER_THRESHOLD = 0.28      # Cosine distance threshold (lower = stricter clusters)
 TFIDF_CLUSTER_THRESHOLD = 0.75
 
 VALID_TREATMENTS = ("summarize", "clean_only", "keep_separate")
@@ -405,10 +405,40 @@ def get_multilingual_embeddings(texts: list[str]) -> np.ndarray:
         vectors.append(resp.data[0].embedding)
     return normalize(np.array(vectors, dtype=np.float32))
 
+def verify_same_event(article_a: dict, article_b: dict) -> bool:
+    """
+    Uses the local LLM as a fast YES/NO gate to confirm two articles
+    cover the same specific news event (works across English, Malay, and Chinese).
+    """
+    prompt = (
+        f"Article 1:\nTitle: {article_a['title']}\nLead: {article_a['content'][:350]}\n\n"
+        f"Article 2:\nTitle: {article_b['title']}\nLead: {article_b['content'][:350]}\n\n"
+        f"Do these two articles report on the SAME specific news event or story "
+        f"(not just the same broad category like general politics or business)? "
+        f"Reply with ONLY 'YES' or 'NO'."
+    )
+    try:
+        response = client.chat.completions.create(
+            model=LOCAL_MODEL,
+            messages=[
+                {"role": "system", "content": "You are a strict news editor. Answer only YES or NO."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+            max_tokens=5,
+        )
+        answer = response.choices[0].message.content.strip().upper()
+        return answer.startswith("YES")
+    except Exception:
+        # If verification fails, default to keeping them separate to avoid bad merges
+        return False
+
+
 def run_clustering_with_evaluation(articles: list[dict]) -> dict[int, list[dict]]:
     """
-    Clusters articles using multilingual embeddings and compares against a TF-IDF baseline.
-    Returns a dict mapping cluster_id -> list of articles.
+    Stage 1: Clusters articles using lead-focused multilingual embeddings (complete linkage)
+             and compares against a TF-IDF baseline.
+    Stage 2: Verifies multi-article clusters with the local LLM to eliminate false merges.
     """
     n = len(articles)
     if n == 0:
@@ -416,7 +446,8 @@ def run_clustering_with_evaluation(articles: list[dict]) -> dict[int, list[dict]
     if n == 1:
         return {0: articles}
 
-    docs = [f"{a['title']}\n{a['content'][:1500]}" for a in articles]
+    # Focus on Title + Lead paragraph (first 450 chars) to avoid broad-topic dilution
+    docs = [f"{a['title']}\n{a['content'][:450]}" for a in articles]
 
     print("\n" + "=" * 65)
     print(" TOPIC CLUSTERING & BASELINE EVALUATION")
@@ -428,7 +459,7 @@ def run_clustering_with_evaluation(articles: list[dict]) -> dict[int, list[dict]
     embed_model = AgglomerativeClustering(
         n_clusters=None,
         metric="cosine",
-        linkage="average",
+        linkage="complete",
         distance_threshold=EMBED_CLUSTER_THRESHOLD,
     )
     embed_labels = embed_model.fit_predict(embed_matrix)
@@ -446,7 +477,7 @@ def run_clustering_with_evaluation(articles: list[dict]) -> dict[int, list[dict]
     tfidf_model = AgglomerativeClustering(
         n_clusters=None,
         metric="cosine",
-        linkage="average",
+        linkage="complete",
         distance_threshold=TFIDF_CLUSTER_THRESHOLD,
     )
     tfidf_labels = tfidf_model.fit_predict(tfidf_matrix)
@@ -458,17 +489,46 @@ def run_clustering_with_evaluation(articles: list[dict]) -> dict[int, list[dict]
         else None
     )
 
-    # Print comparison metrics
-    print(f"  [Multilingual Embeddings] Clusters: {n_embed_clusters} | "
-          f"Silhouette Score: {f'{embed_sil:.4f}' if embed_sil is not None else 'N/A (all 1 or N clusters)'}")
-    print(f"  [TF-IDF Baseline]         Clusters: {n_tfidf_clusters} | "
-          f"Silhouette Score: {f'{tfidf_sil:.4f}' if tfidf_sil is not None else 'N/A (all 1 or N clusters)'}")
+    print(f"  [Multilingual Embeddings] Raw Clusters: {n_embed_clusters} | "
+          f"Silhouette Score: {f'{embed_sil:.4f}' if embed_sil is not None else 'N/A'}")
+    print(f"  [TF-IDF Baseline]         Raw Clusters: {n_tfidf_clusters} | "
+          f"Silhouette Score: {f'{tfidf_sil:.4f}' if tfidf_sil is not None else 'N/A'}")
+
+    # Group raw embedding clusters
+    raw_clusters: dict[int, list[dict]] = {}
+    for label, article in zip(embed_labels, articles):
+        raw_clusters.setdefault(int(label), []).append(article)
+
+    # --- Stage 2: LLM Verification Gate ---
+    verified_clusters: dict[int, list[dict]] = {}
+    next_id = 0
+    splits = 0
+
+    for group in raw_clusters.values():
+        if len(group) == 1:
+            verified_clusters[next_id] = group
+            next_id += 1
+            continue
+
+        # Verify each article against the anchor; split out any false positives
+        anchor = group[0]
+        confirmed = [anchor]
+        for candidate in group[1:]:
+            if verify_same_event(anchor, candidate):
+                confirmed.append(candidate)
+            else:
+                splits += 1
+                verified_clusters[next_id] = [candidate]
+                next_id += 1
+
+        verified_clusters[next_id] = confirmed
+        next_id += 1
+
+    print(f"  [LLM Verification Gate]   Final Clusters: {len(verified_clusters)} "
+          f"(split {splits} false-positive merge(s))")
     print("=" * 65 + "\n")
 
-    clusters: dict[int, list[dict]] = {}
-    for label, article in zip(embed_labels, articles):
-        clusters.setdefault(int(label), []).append(article)
-    return clusters
+    return verified_clusters
 
 # =====================================================================
 # HIERARCHICAL LOCAL AI SUMMARIZATION (NO SILENT TRUNCATION)
