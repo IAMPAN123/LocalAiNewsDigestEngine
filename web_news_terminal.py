@@ -5,6 +5,7 @@ import json
 import sqlite3
 import hashlib
 import textwrap
+import shutil
 from datetime import datetime
 from difflib import SequenceMatcher
 from urllib.parse import urljoin, urlparse, urlunparse
@@ -31,7 +32,7 @@ EMBEDDING_MODEL = "bge-m3"          # Multilingual embedding model in Ollama
 AUTH_STATE_FILE = "auth_state.json"
 DB_FILE = "seen_articles.db"
 SOURCES_FILE = "sources.json"
-
+CONFIG_FILE = "user_config.json"
 JS_DELAY_MS = 3000
 MIN_ARTICLE_LENGTH = 300
 HOMEPAGE_SCROLL_COUNT = 3
@@ -236,7 +237,7 @@ def login_and_save_cookies(login_url: str):
 URL_DATE_REGEX = re.compile(r"/(202\d)[/-](\d{2})[/-](\d{2})(?:/|$|-)")
 
 def url_has_older_date(url: str, today_str: str) -> bool:
-    """Returns True if the URL explicitly contains a date that is not today."""
+    #Returns True if the URL explicitly contains a date that is not today.
     match = URL_DATE_REGEX.search(url)
     if not match:
         return False
@@ -307,7 +308,7 @@ def discover_article_links(page, base_url: str) -> list:
     return [(url, title) for _, url, title in scored_links]
 
 def clean_extracted_text(text: str) -> str:
-    """Removes leftover 'Read more', social prompts, and excessive blank lines."""
+    #Removes leftover 'Read more', social prompts, and excessive blank lines.
     lines = []
     junk_patterns = re.compile(
         r"^(read more|also read|related|follow us|share this|advertisement|subscribe)\b",
@@ -368,7 +369,7 @@ def fetch_and_validate_article(page, url: str) -> tuple[str | None, str | None, 
     return clean_extracted_text(extracted), pub_date, None
 
 def collect_articles_from_sources(conn, sources: list[dict], headless: bool) -> list[dict]:
-    """Scrapes ALL new articles published today from each configured source."""
+    #Scrapes ALL new articles published today from each configured source.
     today_str = datetime.now().strftime("%Y-%m-%d")
     collected = []
 
@@ -427,7 +428,7 @@ def collect_articles_from_sources(conn, sources: list[dict], headless: bool) -> 
 # TOPIC CLUSTERING & BASELINE EVALUATION (Embeddings vs. TF-IDF)
 # =====================================================================
 def get_multilingual_embeddings(texts: list[str]) -> np.ndarray:
-    """Fetches dense multilingual vectors from Ollama (e.g., bge-m3)."""
+    #Fetches dense multilingual vectors from Ollama (e.g., bge-m3).
     vectors = []
     for t in texts:
         resp = client.embeddings.create(model=EMBEDDING_MODEL, input=t[:2000])
@@ -565,7 +566,7 @@ def is_correct_language(text: str, target_language: str) -> bool:
         return True
 
 def split_into_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]:
-    """Splits long text along paragraph boundaries so no content is dropped."""
+    #Splits long text along paragraph boundaries so no content is dropped.
     paragraphs = text.split("\n\n")
     chunks, current = [], ""
     for para in paragraphs:
@@ -683,7 +684,7 @@ def get_summary_preferences() -> tuple[str, int]:
 # =====================================================================
 # TWO PROCESSING MODES
 # =====================================================================
-def run_individual_mode(articles: list[dict], language: str, max_words: int):
+def run_individual_mode(articles: list[dict], language: str, word_limits: dict):
     print("\n" + "=" * 65)
     print(" INDIVIDUAL ARTICLE MODE OUTPUT")
     print("=" * 65)
@@ -695,7 +696,10 @@ def run_individual_mode(articles: list[dict], language: str, max_words: int):
         print(f"URL:   {art['url']}\n")
 
         if art["treatment"] == "summarize":
-            summary = summarize_hierarchical(art["content"], language=language, max_words=max_words)
+            detail = art.get("detail_level", "normal")
+            target_words = word_limits.get(detail, word_limits["normal"])
+            print(f"DETAIL LEVEL: {detail.upper()} (max {target_words} words)")
+            summary = summarize_hierarchical(art["content"], language=language, max_words=target_words)
             print("SUMMARY:")
             print(textwrap.indent(textwrap.fill(summary, width=72), "  "))
         else:
@@ -704,7 +708,7 @@ def run_individual_mode(articles: list[dict], language: str, max_words: int):
             print(textwrap.indent(art["content"], "  "))
         print("-" * 65 + "\n")
 
-def run_full_day_digest_mode(articles: list[dict], language: str, max_words: int):
+def run_full_day_digest_mode(articles: list[dict], language: str, word_limits: dict):
     to_cluster = [a for a in articles if a["treatment"] == "summarize"]
     clean_only = [a for a in articles if a["treatment"] == "clean_only"]
     keep_separate = [a for a in articles if a["treatment"] == "keep_separate"]
@@ -714,12 +718,21 @@ def run_full_day_digest_mode(articles: list[dict], language: str, max_words: int
     print(f" FULL-DAY NEWS DIGEST ({today_str}) | Language: {language}")
     print("#" * 65)
 
-    # 1. Topic-Clustered Consolidated Summaries
     if to_cluster:
         clusters = run_clustering_with_evaluation(to_cluster)
         for c_idx, (_, group) in enumerate(clusters.items(), start=1):
+            # --- UPDATED BLOCK: determine cluster detail level & word limit ---
+            levels = [a.get("detail_level", "normal") for a in group]
+            if "detailed" in levels:
+                cluster_detail = "detailed"
+            elif "normal" in levels:
+                cluster_detail = "normal"
+            else:
+                cluster_detail = "brief"
+            target_words = word_limits.get(cluster_detail, word_limits["normal"])
+
             print("=" * 65)
-            print(f" TOPIC CLUSTER {c_idx} ({len(group)} article(s))")
+            print(f" TOPIC CLUSTER {c_idx} ({len(group)} article(s) | Detail: {cluster_detail.upper()}, max {target_words} words)")
             print("=" * 65)
 
             combined_text = "\n\n".join(
@@ -729,7 +742,7 @@ def run_full_day_digest_mode(articles: list[dict], language: str, max_words: int
             summary = summarize_hierarchical(
                 combined_text,
                 language=language,
-                max_words=max_words,
+                max_words=target_words, # Uses the cluster's target_words
                 is_cluster=(len(group) > 1),
             )
             print("\nCONSOLIDATED SUMMARY:")
@@ -760,6 +773,329 @@ def run_full_day_digest_mode(articles: list[dict], language: str, max_words: int
             print(textwrap.indent(a["content"], "  "))
             print("-" * 65)
 
+
+# =====================================================================
+# PORTABLE USER CONFIGURATION (PREFERENCES, RULES, SOURCES)
+# =====================================================================
+def get_default_config() -> dict:
+    # Returns the default portable configuration structure
+    return {
+        "preferences": {
+            "language": "English",
+            "word_limits": {
+                "brief": 50,
+                "normal": 100,
+                "detailed": 180,
+            },
+        },
+        "interest_rules": [
+            {
+                "id": 1,
+                "enabled": True,
+                "text": "Skip sports match reports and results, unless a sports figure is involved in a non-sports issue like a crime or business deal.",
+            },
+            {
+                "id": 2,
+                "enabled": True,
+                "text": "Only brief mentions of celebrity or entertainment news.",
+            },
+        ],
+        "sources": load_sources() if os.path.exists(SOURCES_FILE) else [],
+    }
+
+def load_user_config() -> dict:
+    # Loads the unified config file, creating it with defaults if missing
+    if not os.path.exists(CONFIG_FILE):
+        cfg = get_default_config()
+        save_user_config(cfg)
+        return cfg
+    with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_user_config(cfg: dict):
+    # Saves all user settings, rules, and sources to a single portable JSON file
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+    # Keep sources.json in sync for backward compatibility
+    if "sources" in cfg:
+        save_sources(cfg["sources"])
+
+def export_config_backup():
+    # Exports the portable configuration to a user-specified path
+    dest = input("Enter backup file path (default: news_config_backup.json): ").strip()
+    if not dest:
+        dest = "news_config_backup.json"
+    cfg = load_user_config()
+    cfg["sources"] = load_sources()
+    save_user_config(cfg)
+    shutil.copyfile(CONFIG_FILE, dest)
+    print(f"  Backup exported to '{dest}'. You can copy this file to another laptop.")
+
+def import_config_backup():
+    # Imports a portable configuration file from another laptop
+    src = input("Enter backup file path to import: ").strip()
+    if not src or not os.path.exists(src):
+        print("  File not found.")
+        return
+    try:
+        with open(src, "r", encoding="utf-8") as f:
+            imported = json.load(f)
+        if "preferences" not in imported or "interest_rules" not in imported:
+            print("  Invalid configuration file format.")
+            return
+        save_user_config(imported)
+        print("  Configuration, rules, and sources restored successfully.")
+    except Exception as e:
+        print(f"  Import failed: {e}")
+
+# =====================================================================
+# CONDITIONAL INTEREST RULE CLASSIFIER
+# =====================================================================
+def evaluate_article_rules(title: str, content: str, rules: list[dict]) -> dict:
+    # Evaluates an article against active plain-language rules using the local LLM.
+    # Returns: {"action": "include"|"skip"|"brief"|"detailed", "matched_rule_id": int|None, "reason": str}
+    active_rules = [r for r in rules if r.get("enabled", True)]
+    if not active_rules:
+        return {"action": "normal", "matched_rule_id": None, "reason": "No active rules."}
+
+    rules_block = "\n".join(f"Rule {r['id']}: {r['text']}" for r in active_rules)
+
+    system_prompt = (
+        "You are a strict news filter classifier. Evaluate the article against the user's rules, "
+        "paying close attention to conditional exceptions (such as 'unless', 'except', 'only if'). "
+        "Note: If a rule says 'only brief mentions of X', that means whenever an article is about X, "
+        "you must choose 'brief' (do not look for whether X was mentioned briefly in the text).\n"
+        "Choose ONE action:\n"
+        "- 'skip': if a rule says to skip/exclude this article and no exception applies.\n"
+        "- 'brief': if a rule asks for only a brief mention or short summary for this topic.\n"
+        "- 'detailed': if a rule says to emphasize, prioritize, or always include in detail.\n"
+        "- 'normal': if the article is NOT about any topic restricted or modified by the rules, "
+        "or if an exception overrides a skip rule.\n"
+        "Respond ONLY with valid JSON in this exact format:\n"
+        '{"action": "normal", "matched_rule_id": null, "reason": "one short sentence"}'
+    )
+
+    user_prompt = (
+        f"USER RULES:\n{rules_block}\n\n"
+        f"ARTICLE TITLE: {title}\n"
+        f"ARTICLE LEAD: {content[:600]}\n\n"
+        "Return ONLY the JSON object."
+    )
+
+    try:
+        response = client.chat.completions.create(
+            model=LOCAL_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.0,
+            max_tokens=120,
+        )
+        raw = response.choices[0].message.content.strip()
+
+        # Extract JSON block even if the model wraps it in text or backticks
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            return {"action": "normal", "matched_rule_id": None, "reason": "Fallback (non-JSON output)."}
+
+        result = json.loads(match.group(0))
+        action = str(result.get("action", "normal")).lower().strip()
+        if action not in ("skip", "brief", "normal", "detailed"):
+            action = "normal"
+
+        return {
+            "action": action,
+            "matched_rule_id": result.get("matched_rule_id"),
+            "reason": str(result.get("reason", "")).strip(),
+        }
+    except Exception as e:
+        return {"action": "normal", "matched_rule_id": None, "reason": f"Fallback ({e})."}
+
+def apply_interest_rules(articles: list[dict], rules: list[dict]) -> tuple[list[dict], list[dict]]:
+    # Classifies all collected articles, returning (kept_articles, skipped_articles)
+    kept, skipped = [], []
+    active_rules = [r for r in rules if r.get("enabled", True)]
+
+    if not active_rules:
+        for a in articles:
+            a["detail_level"] = "normal"
+            a["rule_decision"] = {"action": "normal", "matched_rule_id": None, "reason": "No active rules."}
+        return articles, []
+
+    print(f"\nEvaluating {len(articles)} article(s) against {len(active_rules)} interest rule(s)...")
+    for a in articles:
+        # Sources marked keep_separate bypass interest filtering
+        if a.get("treatment") == "keep_separate":
+            a["detail_level"] = "normal"
+            a["rule_decision"] = {"action": "normal", "matched_rule_id": None, "reason": "Source marked keep_separate."}
+            kept.append(a)
+            continue
+
+        decision = evaluate_article_rules(a["title"], a["content"], active_rules)
+        a["rule_decision"] = decision
+        a["detail_level"] = decision["action"]
+
+        if decision["action"] == "skip":
+            skipped.append(a)
+        else:
+            kept.append(a)
+
+    return kept, skipped
+
+def print_filter_audit(kept: list[dict], skipped: list[dict], rules: list[dict]):
+    # Prints a transparent report of which rules skipped or modified articles
+    rule_lookup = {r["id"]: r["text"] for r in rules}
+    print("\n" + "=" * 65)
+    print(f" INTEREST FILTER AUDIT | Kept: {len(kept)} | Skipped: {len(skipped)}")
+    print("=" * 65)
+
+    if skipped:
+        print(" SKIPPED ARTICLES:")
+        for a in skipped:
+            dec = a["rule_decision"]
+            rid = dec.get("matched_rule_id")
+            rtext = rule_lookup.get(rid, "Unknown rule")
+            print(f"  - {a['title'][:65]}")
+            print(f"    Matched Rule #{rid}: {rtext}")
+            print(f"    Reason: {dec.get('reason')}")
+    else:
+        print("  No articles were skipped.")
+
+    adjusted = [a for a in kept if a.get("detail_level") in ("brief", "detailed")]
+    if adjusted:
+        print("\n DETAIL-ADJUSTED ARTICLES:")
+        for a in adjusted:
+            dec = a["rule_decision"]
+            print(f"  - [{a['detail_level'].upper()}] {a['title'][:65]} (Rule #{dec.get('matched_rule_id')}: {dec.get('reason')})")
+    print("=" * 65 + "\n")
+
+# =====================================================================
+# INTEREST RULES & PREFERENCES MENU
+# =====================================================================
+def manage_interests_menu():
+    # Interactive CLI to view, edit, test, and back up interest rules and preferences
+    while True:
+        cfg = load_user_config()
+        prefs = cfg["preferences"]
+        limits = prefs["word_limits"]
+        rules = cfg["interest_rules"]
+
+        print("\n" + "=" * 65)
+        print(" TOPICS, INTEREST RULES & PORTABLE SETTINGS")
+        print("=" * 65)
+        print(f" Default Language : {prefs['language']}")
+        print(f" Word Limits      : Brief={limits['brief']} | Normal={limits['normal']} | Detailed={limits['detailed']}")
+        print("\n Active & Saved Rules:")
+        if not rules:
+            print("  (No rules configured.)")
+        else:
+            for r in rules:
+                status = "ON " if r.get("enabled", True) else "OFF"
+                print(f"  [{r['id']}] ({status}) {r['text']}")
+
+        print("\nOptions:")
+        print("  (a) Add rule        | (e) Edit rule      | (t) Toggle ON/OFF")
+        print("  (d) Delete rule     | (test) Test rules  | (p) Edit language & word limits")
+        print("  (exp) Export backup | (imp) Import backup | (b) Back")
+        cmd = input("Select: ").strip().lower()
+
+        if cmd == "a":
+            text = input("  Enter plain-language rule: ").strip()
+            if text:
+                next_id = max((r["id"] for r in rules), default=0) + 1
+                rules.append({"id": next_id, "enabled": True, "text": text})
+                save_user_config(cfg)
+                print(f"  Added Rule #{next_id}.")
+
+        elif cmd == "e" and rules:
+            try:
+                rid = int(input("  Enter Rule ID to edit: ").strip())
+                for r in rules:
+                    if r["id"] == rid:
+                        print(f"  Current: {r['text']}")
+                        new_text = input("  New text: ").strip()
+                        if new_text:
+                            r["text"] = new_text
+                            save_user_config(cfg)
+                            print("  Rule updated.")
+                        break
+            except ValueError:
+                print("  Invalid ID.")
+
+        elif cmd == "t" and rules:
+            try:
+                rid = int(input("  Enter Rule ID to toggle ON/OFF: ").strip())
+                for r in rules:
+                    if r["id"] == rid:
+                        r["enabled"] = not r.get("enabled", True)
+                        save_user_config(cfg)
+                        print(f"  Rule #{rid} is now {'ON' if r['enabled'] else 'OFF'}.")
+                        break
+            except ValueError:
+                print("  Invalid ID.")
+
+        elif cmd == "d" and rules:
+            try:
+                rid = int(input("  Enter Rule ID to delete: ").strip())
+                cfg["interest_rules"] = [r for r in rules if r["id"] != rid]
+                save_user_config(cfg)
+                print(f"  Deleted Rule #{rid}.")
+            except ValueError:
+                print("  Invalid ID.")
+
+        elif cmd == "test":
+            sample_input = input("  Enter Article URL or Test Title: ").strip()
+            if not sample_input:
+                continue
+
+            if sample_input.startswith(("http://", "https://")):
+                print("  Fetching article content from URL...")
+                with sync_playwright() as p:
+                    browser, context = create_browser_context(p, headless=True)
+                    page = context.new_page()
+                    article_text, _, error = fetch_and_validate_article(page, sample_input)
+                    sample_title = page.title() or sample_input
+                    browser.close()
+
+                if error or not article_text:
+                    print(f"  Could not fetch article: {error}")
+                    continue
+                sample_lead = article_text
+                print(f"  Fetched Title: {sample_title}")
+            else:
+                sample_title = sample_input
+                sample_lead = input("  Test Article Snippet (optional): ").strip()
+
+            print("  Evaluating with local LLM...")
+            dec = evaluate_article_rules(sample_title, sample_lead, rules)
+            print(f"\n  -> DECISION : {dec['action'].upper()}")
+            print(f"  -> RULE ID  : {dec['matched_rule_id']}")
+            print(f"  -> REASON   : {dec['reason']}")
+
+        elif cmd == "p":
+            lang, normal_w = get_summary_preferences()
+            brief_in = input(f"  Brief summary max words (current {limits['brief']}): ").strip()
+            det_in = input(f"  Detailed summary max words (current {limits['detailed']}): ").strip()
+            prefs["language"] = lang
+            limits["normal"] = normal_w
+            if brief_in.isdigit() and int(brief_in) > 0:
+                limits["brief"] = int(brief_in)
+            if det_in.isdigit() and int(det_in) > 0:
+                limits["detailed"] = int(det_in)
+            save_user_config(cfg)
+            print("  Preferences saved.")
+
+        elif cmd == "exp":
+            export_config_backup()
+
+        elif cmd == "imp":
+            import_config_backup()
+
+        elif cmd == "b":
+            break
+
+
 # =====================================================================
 # MAIN CLI LOOP
 # =====================================================================
@@ -773,10 +1109,11 @@ def main():
         print("2. Run Full-Day Digest Mode (with Topic Clustering)")
         print("3. Manage News Sources & Treatments (Summarize / Clean / Separate)")
         print("4. Log in to a subscription site (save cookies)")
-        print("5. Exit")
-        choice = input("\nSelect an option (1-5): ").strip()
+        print("5. Manage Topics, Interest Rules & Portable Backups")
+        print("6. Exit")
+        choice = input("\nSelect an option (1-6): ").strip()
 
-        if choice == "5":
+        if choice == "6":
             break
         elif choice == "3":
             manage_sources_menu()
@@ -785,6 +1122,9 @@ def main():
             login_url = input("Enter the website login URL: ").strip()
             if login_url:
                 login_and_save_cookies(login_url)
+            continue
+        elif choice == "5":
+            manage_interests_menu()
             continue
         elif choice not in ("1", "2"):
             continue
@@ -797,7 +1137,11 @@ def main():
         vis = input("Use visible browser? (y/N - choose 'y' for NYT/strict sites): ").strip().lower()
         headless_mode = (vis != "y")
 
-        language, max_words = get_summary_preferences()
+        cfg = load_user_config()
+        language = cfg["preferences"]["language"]
+        word_limits = cfg["preferences"]["word_limits"]
+        rules = cfg["interest_rules"]
+
         print(f"\nCollecting articles from {len(sources)} source(s)...")
         articles = collect_articles_from_sources(conn, sources, headless=headless_mode)
 
@@ -805,10 +1149,27 @@ def main():
             print("\nNo new articles collected (all were duplicates or inaccessible).")
             continue
 
+        # Apply plain-language conditional rules before processing or clustering
+        kept_articles, skipped_articles = apply_interest_rules(articles, rules)
+        print_filter_audit(kept_articles, skipped_articles, rules)
+
+        if not kept_articles:
+            print("All collected articles were filtered out by your interest rules.")
+            continue
+
         if choice == "1":
-            run_individual_mode(articles, language, max_words)
+            run_individual_mode(kept_articles, language, word_limits)
         else:
-            run_full_day_digest_mode(articles, language, max_words)
+            run_full_day_digest_mode(kept_articles, language, word_limits)
+
+        if not articles:
+            print("\nNo new articles collected (all were duplicates or inaccessible).")
+            continue
+
+        if choice == "1":
+            run_individual_mode(articles, language, word_limits)
+        else:
+            run_full_day_digest_mode(articles, language, word_limits)
 
     conn.close()
 
