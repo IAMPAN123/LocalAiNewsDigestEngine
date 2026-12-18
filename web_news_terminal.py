@@ -19,6 +19,12 @@ from bs4 import BeautifulSoup
 import trafilatura
 from openai import OpenAI
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
 
 # Ensure UTF-8 printing works on Windows terminals (for Chinese/Malay)
 if hasattr(sys.stdout, "reconfigure"):
@@ -41,6 +47,14 @@ EMBED_CLUSTER_THRESHOLD = 0.28      # Cosine distance threshold (lower = stricte
 TFIDF_CLUSTER_THRESHOLD = 0.75
 
 VALID_TREATMENTS = ("summarize", "clean_only", "keep_separate")
+
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+DRIVE_CREDENTIALS_FILE = "credentials.json"
+DRIVE_TOKEN_FILE = "token.json"
+DRIVE_ROOT_FOLDER = "LocalAI_News_Sync"
+LOCAL_SYNC_STAGING_DIR = "drive_sync_staging"
+SCHEMA_VERSION = "1.0"
+
 
 TARGET_LANG_CODES = {
     "English": {"en"},
@@ -682,14 +696,201 @@ def get_summary_preferences() -> tuple[str, int]:
     return language, max_words
 
 # =====================================================================
+# LAPTOP-TO-PHONE DELIVERY VIA GOOGLE DRIVE (SYNC-SAFE WITH MANIFEST)
+# =====================================================================
+def get_drive_service():
+    # Authenticates with Google Drive via OAuth2 and caches token.json locally
+    creds = None
+    if os.path.exists(DRIVE_TOKEN_FILE):
+        creds = Credentials.from_authorized_user_file(DRIVE_TOKEN_FILE, DRIVE_SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            if not os.path.exists(DRIVE_CREDENTIALS_FILE):
+                raise FileNotFoundError(
+                    f"Missing '{DRIVE_CREDENTIALS_FILE}'. Download OAuth Desktop credentials from Google Cloud Console."
+                )
+            flow = InstalledAppFlow.from_client_secrets_file(DRIVE_CREDENTIALS_FILE, DRIVE_SCOPES)
+            creds = flow.run_local_server(port=0)
+        with open(DRIVE_TOKEN_FILE, "w", encoding="utf-8") as token:
+            token.write(creds.to_json())
+
+    return build("drive", "v3", credentials=creds)
+
+def get_or_create_drive_folder(service, folder_name: str, parent_id: str | None = None) -> str:
+    # Finds an existing non-trashed Drive folder by name (inside parent_id) or creates it
+    safe_name = folder_name.replace("'", "\\'")
+    query = (
+        f"name = '{safe_name}' and "
+        f"mimeType = 'application/vnd.google-apps.folder' and "
+        f"trashed = false"
+    )
+    if parent_id:
+        query += f" and '{parent_id}' in parents"
+
+    results = service.files().list(q=query, spaces="drive", fields="files(id, name)").execute()
+    files = results.get("files", [])
+    if files:
+        return files[0]["id"]
+
+    metadata = {
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+    }
+    if parent_id:
+        metadata["parents"] = [parent_id]
+
+    folder = service.files().create(body=metadata, fields="id").execute()
+    return folder["id"]
+
+def write_json_atomic_local(filepath: str, data: dict) -> tuple[str, int]:
+    # Writes JSON via a temporary .tmp file and renames atomically; returns (sha256, size_bytes)
+    raw_bytes = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+    tmp_path = filepath + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(raw_bytes)
+    os.replace(tmp_path, filepath)
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    return sha256_hex, len(raw_bytes)
+
+def upload_or_update_json_on_drive(service, parent_folder_id: str, filename: str, local_path: str) -> str:
+    # Uploads a JSON file to Google Drive, updating it if an identical filename already exists
+    safe_name = filename.replace("'", "\\'")
+    query = f"name = '{safe_name}' and '{parent_folder_id}' in parents and trashed = false"
+    existing = service.files().list(q=query, spaces="drive", fields="files(id)").execute().get("files", [])
+
+    media = MediaFileUpload(local_path, mimetype="application/json", resumable=True)
+    if existing:
+        file_id = existing[0]["id"]
+        service.files().update(fileId=file_id, media_body=media).execute()
+        return file_id
+
+    metadata = {"name": filename, "parents": [parent_folder_id]}
+    created = service.files().create(body=metadata, media_body=media, fields="id").execute()
+    return created["id"]
+
+def make_article_id(url: str) -> str:
+    # Generates a deterministic 8-character article ID from the normalized URL
+    return hashlib.sha256(normalize_url(url).encode("utf-8")).hexdigest()[:8]
+
+def deliver_session_to_drive(
+    mode: str,
+    language: str,
+    processed_articles: list[dict],
+    digest_payload: dict | None = None,
+):
+    # Stages all cleaned articles, summaries, optional daily digest, and the final manifest
+    # locally, then uploads content files FIRST and the manifest LAST to Google Drive.
+    now = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    run_id = now.strftime("%Y%m%d_%H%M%S")
+
+    local_date_dir = os.path.join(LOCAL_SYNC_STAGING_DIR, date_str)
+    os.makedirs(local_date_dir, exist_ok=True)
+
+    print("\n" + "=" * 65)
+    print(f" GOOGLE DRIVE DELIVERY ({DRIVE_ROOT_FOLDER}/{date_str}/)")
+    print("=" * 65)
+    print("Connecting to Google Drive...")
+    service = get_drive_service()
+    root_folder_id = get_or_create_drive_folder(service, DRIVE_ROOT_FOLDER)
+    date_folder_id = get_or_create_drive_folder(service, date_str, parent_id=root_folder_id)
+
+    manifest_articles = []
+
+    # Step 1: Write and upload each individual article file (cleaned full text + summary)
+    for art in processed_articles:
+        art_id = art.get("article_id") or make_article_id(art["url"])
+        filename = f"art_{art_id}.json"
+        local_path = os.path.join(local_date_dir, filename)
+
+        article_file_data = {
+            "schema_version": SCHEMA_VERSION,
+            "article_id": art_id,
+            "title": art["title"],
+            "source_name": art["source_name"],
+            "url": art["url"],
+            "pub_date": art.get("pub_date", date_str),
+            "treatment": art["treatment"],
+            "detail_level": art.get("detail_level", "normal"),
+            "language": language,
+            "has_summary": bool(art.get("summary")),
+            "summary": art.get("summary") or "",
+            "full_text": art["content"],
+        }
+
+        sha256_hex, size_bytes = write_json_atomic_local(local_path, article_file_data)
+        upload_or_update_json_on_drive(service, date_folder_id, filename, local_path)
+
+        manifest_articles.append({
+            "article_id": art_id,
+            "filename": filename,
+            "title": art["title"],
+            "source_name": art["source_name"],
+            "treatment": art["treatment"],
+            "has_summary": bool(art.get("summary")),
+            "sha256": sha256_hex,
+            "size_bytes": size_bytes,
+        })
+        print(f"  [Uploaded] {filename} ({size_bytes} bytes)")
+
+    # Step 2: If in full-day digest mode, write and upload the digest file
+    manifest_digest = None
+    if digest_payload is not None:
+        digest_filename = f"digest_{run_id}.json"
+        digest_local_path = os.path.join(local_date_dir, digest_filename)
+        digest_payload["schema_version"] = SCHEMA_VERSION
+        digest_payload["run_id"] = run_id
+        digest_payload["date"] = date_str
+        digest_payload["language"] = language
+
+        d_sha256, d_size = write_json_atomic_local(digest_local_path, digest_payload)
+        upload_or_update_json_on_drive(service, date_folder_id, digest_filename, digest_local_path)
+
+        manifest_digest = {
+            "filename": digest_filename,
+            "cluster_count": len(digest_payload.get("clusters", [])),
+            "clean_only_count": len(digest_payload.get("clean_only_ids", [])),
+            "keep_separate_count": len(digest_payload.get("keep_separate_ids", [])),
+            "sha256": d_sha256,
+            "size_bytes": d_size,
+        }
+        print(f"  [Uploaded] {digest_filename} ({d_size} bytes)")
+
+    # Step 3: Upload the manifest LAST so the phone never reads an incomplete upload
+    manifest_filename = f"manifest_{run_id}.json"
+    manifest_local_path = os.path.join(local_date_dir, manifest_filename)
+    manifest_data = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "complete",
+        "run_id": run_id,
+        "date": date_str,
+        "created_at": now.isoformat(timespec="seconds"),
+        "mode": mode,
+        "language": language,
+        "digest": manifest_digest,
+        "articles": manifest_articles,
+    }
+
+    write_json_atomic_local(manifest_local_path, manifest_data)
+    upload_or_update_json_on_drive(service, date_folder_id, manifest_filename, manifest_local_path)
+    print(f"  [COMMITTED] {manifest_filename} -> {DRIVE_ROOT_FOLDER}/{date_str}/")
+    print("=" * 65 + "\n")
+
+
+# =====================================================================
 # TWO PROCESSING MODES
 # =====================================================================
-def run_individual_mode(articles: list[dict], language: str, word_limits: dict):
+def run_individual_mode(articles: list[dict], language: str, word_limits: dict) -> list[dict]:
+    # Processes each article independently and returns the list with summaries attached
     print("\n" + "=" * 65)
     print(" INDIVIDUAL ARTICLE MODE OUTPUT")
     print("=" * 65)
 
     for idx, art in enumerate(articles, start=1):
+        art["article_id"] = make_article_id(art["url"])
         print("-" * 65)
         print(f"[{idx}/{len(articles)}] [{art['source_name']} | {art['treatment'].upper()}]")
         print(f"TITLE: {art['title']}")
@@ -700,15 +901,24 @@ def run_individual_mode(articles: list[dict], language: str, word_limits: dict):
             target_words = word_limits.get(detail, word_limits["normal"])
             print(f"DETAIL LEVEL: {detail.upper()} (max {target_words} words)")
             summary = summarize_hierarchical(art["content"], language=language, max_words=target_words)
+            art["summary"] = summary
             print("SUMMARY:")
             print(textwrap.indent(textwrap.fill(summary, width=72), "  "))
         else:
+            art["summary"] = ""
             label = "CLEANED FULL ARTICLE" if art["treatment"] == "clean_only" else "FULL ARTICLE (KEPT SEPARATE)"
             print(f"{label}:")
             print(textwrap.indent(art["content"], "  "))
         print("-" * 65 + "\n")
 
-def run_full_day_digest_mode(articles: list[dict], language: str, word_limits: dict):
+    return articles
+
+def run_full_day_digest_mode(articles: list[dict], language: str, word_limits: dict) -> tuple[list[dict], dict]:
+    # Builds the clustered daily digest and returns (all_articles, digest_payload) for Drive delivery
+    for a in articles:
+        a["article_id"] = make_article_id(a["url"])
+        a.setdefault("summary", "")
+
     to_cluster = [a for a in articles if a["treatment"] == "summarize"]
     clean_only = [a for a in articles if a["treatment"] == "clean_only"]
     keep_separate = [a for a in articles if a["treatment"] == "keep_separate"]
@@ -718,10 +928,12 @@ def run_full_day_digest_mode(articles: list[dict], language: str, word_limits: d
     print(f" FULL-DAY NEWS DIGEST ({today_str}) | Language: {language}")
     print("#" * 65)
 
+    digest_clusters = []
+
+    # 1. Topic-Clustered Consolidated Summaries
     if to_cluster:
         clusters = run_clustering_with_evaluation(to_cluster)
         for c_idx, (_, group) in enumerate(clusters.items(), start=1):
-            # --- UPDATED BLOCK: determine cluster detail level & word limit ---
             levels = [a.get("detail_level", "normal") for a in group]
             if "detailed" in levels:
                 cluster_detail = "detailed"
@@ -742,9 +954,30 @@ def run_full_day_digest_mode(articles: list[dict], language: str, word_limits: d
             summary = summarize_hierarchical(
                 combined_text,
                 language=language,
-                max_words=target_words, # Uses the cluster's target_words
+                max_words=target_words,
                 is_cluster=(len(group) > 1),
             )
+
+            # Attach the summary to single-article clusters or store cluster summary on each member
+            for a in group:
+                a["summary"] = summary
+
+            digest_clusters.append({
+                "cluster_id": c_idx,
+                "detail_level": cluster_detail,
+                "consolidated_summary": summary,
+                "source_articles": [
+                    {
+                        "article_id": a["article_id"],
+                        "filename": f"art_{a['article_id']}.json",
+                        "source_name": a["source_name"],
+                        "title": a["title"],
+                        "url": a["url"],
+                    }
+                    for a in group
+                ],
+            })
+
             print("\nCONSOLIDATED SUMMARY:")
             print(textwrap.indent(textwrap.fill(summary, width=72), "  "))
 
@@ -772,6 +1005,13 @@ def run_full_day_digest_mode(articles: list[dict], language: str, word_limits: d
             print(f"\n[{a['source_name']}] {a['title']}\nURL: {a['url']}\n")
             print(textwrap.indent(a["content"], "  "))
             print("-" * 65)
+
+    digest_payload = {
+        "clusters": digest_clusters,
+        "clean_only_ids": [a["article_id"] for a in clean_only],
+        "keep_separate_ids": [a["article_id"] for a in keep_separate],
+    }
+    return articles, digest_payload
 
 
 # =====================================================================
@@ -1158,9 +1398,31 @@ def main():
             continue
 
         if choice == "1":
-            run_individual_mode(kept_articles, language, word_limits)
+            processed = run_individual_mode(kept_articles, language, word_limits)
+            upload_choice = input("Upload results and manifest to Google Drive? (Y/n): ").strip().lower()
+            if upload_choice != "n":
+                try:
+                    deliver_session_to_drive(
+                        mode="individual",
+                        language=language,
+                        processed_articles=processed,
+                        digest_payload=None,
+                    )
+                except Exception as e:
+                    print(f"Google Drive delivery failed: {e}")
         else:
-            run_full_day_digest_mode(kept_articles, language, word_limits)
+            processed, digest_payload = run_full_day_digest_mode(kept_articles, language, word_limits)
+            upload_choice = input("Upload digest, articles, and manifest to Google Drive? (Y/n): ").strip().lower()
+            if upload_choice != "n":
+                try:
+                    deliver_session_to_drive(
+                        mode="full_day_digest",
+                        language=language,
+                        processed_articles=processed,
+                        digest_payload=digest_payload,
+                    )
+                except Exception as e:
+                    print(f"Google Drive delivery failed: {e}")
 
         if not articles:
             print("\nNo new articles collected (all were duplicates or inaccessible).")
