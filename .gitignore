@@ -1,5 +1,8 @@
 *.db
+*.json
 auth_state.json
 sources.json
 user_config.json
 credentials.json
+auth_state.json
+drive_sync_staging

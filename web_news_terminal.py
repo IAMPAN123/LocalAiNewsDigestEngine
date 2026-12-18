@@ -54,7 +54,13 @@ DRIVE_TOKEN_FILE = "token.json"
 DRIVE_ROOT_FOLDER = "LocalAI_News_Sync"
 LOCAL_SYNC_STAGING_DIR = "drive_sync_staging"
 SCHEMA_VERSION = "1.0"
+DRIVE_READABLE_SUBFOLDER = "Readable"
 
+WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 TARGET_LANG_CODES = {
     "English": {"en"},
@@ -755,13 +761,37 @@ def write_json_atomic_local(filepath: str, data: dict) -> tuple[str, int]:
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
     return sha256_hex, len(raw_bytes)
 
-def upload_or_update_json_on_drive(service, parent_folder_id: str, filename: str, local_path: str) -> str:
-    # Uploads a JSON file to Google Drive, updating it if an identical filename already exists
-    safe_name = filename.replace("'", "\\'")
+def sanitize_filename(title: str, max_length: int = 90) -> str:
+    # Removes characters disallowed on Windows/Drive and trims trailing dots or spaces
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n]+', "", title)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    cleaned = cleaned[:max_length].strip(" .") or "Untitled_Article"
+    if cleaned.upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f"article_{cleaned}"
+    return cleaned + ".txt"
+
+def write_text_atomic_local(filepath: str, content: str) -> tuple[str, int]:
+    # Writes UTF-8 plain text via a .tmp file and replaces atomically; returns (sha256, size_bytes)
+    raw_bytes = content.encode("utf-8")
+    tmp_path = filepath + ".tmp"
+    with open(tmp_path, "wb") as f:
+        f.write(raw_bytes)
+    os.replace(tmp_path, filepath)
+    return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
+
+def upload_or_update_file_on_drive(
+    service,
+    parent_folder_id: str,
+    filename: str,
+    local_path: str,
+    mimetype: str = "application/json",
+) -> str:
+    # Uploads a file to Drive (or updates it in place if the same name exists in parent_folder_id)
+    safe_name = filename.replace("\\", "\\\\").replace("'", "\\'")
     query = f"name = '{safe_name}' and '{parent_folder_id}' in parents and trashed = false"
     existing = service.files().list(q=query, spaces="drive", fields="files(id)").execute().get("files", [])
 
-    media = MediaFileUpload(local_path, mimetype="application/json", resumable=True)
+    media = MediaFileUpload(local_path, mimetype=mimetype, resumable=True)
     if existing:
         file_id = existing[0]["id"]
         service.files().update(fileId=file_id, media_body=media).execute()
@@ -775,20 +805,136 @@ def make_article_id(url: str) -> str:
     # Generates a deterministic 8-character article ID from the normalized URL
     return hashlib.sha256(normalize_url(url).encode("utf-8")).hexdigest()[:8]
 
+def format_readable_article_txt(art: dict, date_str: str, language: str) -> str:
+    # Formats a single article as clean, un-wrapped plain text for Drive web/mobile preview
+    treatment = art.get("treatment", "summarize")
+    detail = art.get("detail_level", "normal")
+    summary = (art.get("summary") or "").strip()
+
+    header_lines = [
+        f"TITLE: {art['title']}",
+        f"SOURCE: {art['source_name']}",
+        f"DATE: {art.get('pub_date', date_str)}",
+        f"URL: {art['url']}",
+        f"TREATMENT: {treatment.upper()}",
+        f"LANGUAGE: {language}",
+    ]
+    if treatment == "summarize":
+        header_lines.append(f"DETAIL LEVEL: {detail.upper()}")
+
+    parts = [
+        "\n".join(header_lines),
+        "=" * 70,
+    ]
+
+    if summary:
+        parts.append(f"\nSUMMARY\n{'-' * 70}\n{summary}")
+
+    if treatment == "clean_only":
+        body_label = "CLEANED FULL ARTICLE (NO SUMMARIZATION)"
+    elif treatment == "keep_separate":
+        body_label = "FULL ARTICLE (KEPT SEPARATE)"
+    else:
+        body_label = "FULL ORIGINAL ARTICLE"
+
+    parts.append(f"\n{body_label}\n{'-' * 70}\n{art['content']}\n")
+    return "\n".join(parts)
+
+def format_readable_digest_txt(
+    digest_payload: dict,
+    article_by_id: dict[str, dict],
+    date_str: str,
+    run_id: str,
+    language: str,
+) -> str:
+    # Formats the full-day digest (clusters + clean_only + keep_separate) as plain text
+    lines = [
+        "#" * 70,
+        f"FULL-DAY NEWS DIGEST ({date_str})",
+        f"RUN ID: {run_id} | LANGUAGE: {language}",
+        "#" * 70,
+    ]
+
+    clusters = digest_payload.get("clusters", [])
+    if clusters:
+        for cluster in clusters:
+            sources = cluster.get("source_articles", [])
+            detail = cluster.get("detail_level", "normal").upper()
+            lines.extend([
+                "",
+                "=" * 70,
+                f"TOPIC CLUSTER {cluster['cluster_id']} ({len(sources)} article(s) | Detail: {detail})",
+                "=" * 70,
+                "",
+                "CONSOLIDATED SUMMARY",
+                "-" * 70,
+                cluster.get("consolidated_summary", ""),
+                "",
+                "BASED ON SOURCES",
+                "-" * 70,
+            ])
+            for src in sources:
+                lines.append(f"- [{src['source_name']}] {src['title']} ({src['url']})")
+
+    clean_only_ids = digest_payload.get("clean_only_ids", [])
+    if clean_only_ids:
+        lines.extend([
+            "",
+            "=" * 70,
+            "CLEANED ARTICLES (NO SUMMARIZATION)",
+            "=" * 70,
+        ])
+        for aid in clean_only_ids:
+            art = article_by_id.get(aid)
+            if not art:
+                continue
+            lines.extend([
+                "",
+                f"[{art['source_name']}] {art['title']}",
+                f"URL: {art['url']}",
+                "-" * 70,
+                art["content"],
+                "-" * 70,
+            ])
+
+    keep_separate_ids = digest_payload.get("keep_separate_ids", [])
+    if keep_separate_ids:
+        lines.extend([
+            "",
+            "=" * 70,
+            "SEPARATE SOURCES (FULL TEXT, EXCLUDED FROM CLUSTERING)",
+            "=" * 70,
+        ])
+        for aid in keep_separate_ids:
+            art = article_by_id.get(aid)
+            if not art:
+                continue
+            lines.extend([
+                "",
+                f"[{art['source_name']}] {art['title']}",
+                f"URL: {art['url']}",
+                "-" * 70,
+                art["content"],
+                "-" * 70,
+            ])
+
+    return "\n".join(lines) + "\n"
+
 def deliver_session_to_drive(
     mode: str,
     language: str,
     processed_articles: list[dict],
     digest_payload: dict | None = None,
 ):
-    # Stages all cleaned articles, summaries, optional daily digest, and the final manifest
-    # locally, then uploads content files FIRST and the manifest LAST to Google Drive.
+    # Stages JSON sync files and human-readable .txt copies locally,
+    # then uploads content files FIRST and the manifest LAST to Google Drive.
     now = datetime.now()
     date_str = now.strftime("%Y-%m-%d")
     run_id = now.strftime("%Y%m%d_%H%M%S")
 
     local_date_dir = os.path.join(LOCAL_SYNC_STAGING_DIR, date_str)
-    os.makedirs(local_date_dir, exist_ok=True)
+    local_readable_dir = os.path.join(local_date_dir, DRIVE_READABLE_SUBFOLDER)
+    os.makedirs(local_readable_dir, exist_ok=True)
 
     print("\n" + "=" * 65)
     print(f" GOOGLE DRIVE DELIVERY ({DRIVE_ROOT_FOLDER}/{date_str}/)")
@@ -797,15 +943,24 @@ def deliver_session_to_drive(
     service = get_drive_service()
     root_folder_id = get_or_create_drive_folder(service, DRIVE_ROOT_FOLDER)
     date_folder_id = get_or_create_drive_folder(service, date_str, parent_id=root_folder_id)
+    readable_folder_id = get_or_create_drive_folder(
+        service,
+        DRIVE_READABLE_SUBFOLDER,
+        parent_id=date_folder_id,
+    )
 
     manifest_articles = []
+    article_by_id: dict[str, dict] = {}
+    used_readable_names: set[str] = set()
 
-    # Step 1: Write and upload each individual article file (cleaned full text + summary)
+    # Step 1: Write and upload each article's JSON sync file and human-readable .txt copy
     for art in processed_articles:
         art_id = art.get("article_id") or make_article_id(art["url"])
+        article_by_id[art_id] = art
+
+        # 1a. Machine-readable JSON (for Android app sync)
         filename = f"art_{art_id}.json"
         local_path = os.path.join(local_date_dir, filename)
-
         article_file_data = {
             "schema_version": SCHEMA_VERSION,
             "article_id": art_id,
@@ -820,13 +975,29 @@ def deliver_session_to_drive(
             "summary": art.get("summary") or "",
             "full_text": art["content"],
         }
-
         sha256_hex, size_bytes = write_json_atomic_local(local_path, article_file_data)
-        upload_or_update_json_on_drive(service, date_folder_id, filename, local_path)
+        upload_or_update_file_on_drive(
+            service, date_folder_id, filename, local_path, mimetype="application/json"
+        )
+
+        # 1b. Human-readable .txt (for manual reading in Google Drive)
+        readable_filename = sanitize_filename(art["title"])
+        if readable_filename.lower() in used_readable_names:
+            stem = readable_filename[:-4]
+            readable_filename = f"{stem}_{art_id}.txt"
+        used_readable_names.add(readable_filename.lower())
+
+        readable_local_path = os.path.join(local_readable_dir, readable_filename)
+        readable_content = format_readable_article_txt(art, date_str, language)
+        write_text_atomic_local(readable_local_path, readable_content)
+        upload_or_update_file_on_drive(
+            service, readable_folder_id, readable_filename, readable_local_path, mimetype="text/plain"
+        )
 
         manifest_articles.append({
             "article_id": art_id,
             "filename": filename,
+            "readable_filename": f"{DRIVE_READABLE_SUBFOLDER}/{readable_filename}",
             "title": art["title"],
             "source_name": art["source_name"],
             "treatment": art["treatment"],
@@ -835,8 +1006,9 @@ def deliver_session_to_drive(
             "size_bytes": size_bytes,
         })
         print(f"  [Uploaded] {filename} ({size_bytes} bytes)")
+        print(f"  [Readable] {DRIVE_READABLE_SUBFOLDER}/{readable_filename}")
 
-    # Step 2: If in full-day digest mode, write and upload the digest file
+    # Step 2: If in full-day digest mode, upload both digest JSON and readable digest .txt
     manifest_digest = None
     if digest_payload is not None:
         digest_filename = f"digest_{run_id}.json"
@@ -847,10 +1019,23 @@ def deliver_session_to_drive(
         digest_payload["language"] = language
 
         d_sha256, d_size = write_json_atomic_local(digest_local_path, digest_payload)
-        upload_or_update_json_on_drive(service, date_folder_id, digest_filename, digest_local_path)
+        upload_or_update_file_on_drive(
+            service, date_folder_id, digest_filename, digest_local_path, mimetype="application/json"
+        )
+
+        digest_txt_filename = f"Daily_Digest_{run_id}.txt"
+        digest_txt_local_path = os.path.join(local_readable_dir, digest_txt_filename)
+        digest_txt_content = format_readable_digest_txt(
+            digest_payload, article_by_id, date_str, run_id, language
+        )
+        write_text_atomic_local(digest_txt_local_path, digest_txt_content)
+        upload_or_update_file_on_drive(
+            service, readable_folder_id, digest_txt_filename, digest_txt_local_path, mimetype="text/plain"
+        )
 
         manifest_digest = {
             "filename": digest_filename,
+            "readable_filename": f"{DRIVE_READABLE_SUBFOLDER}/{digest_txt_filename}",
             "cluster_count": len(digest_payload.get("clusters", [])),
             "clean_only_count": len(digest_payload.get("clean_only_ids", [])),
             "keep_separate_count": len(digest_payload.get("keep_separate_ids", [])),
@@ -858,8 +1043,9 @@ def deliver_session_to_drive(
             "size_bytes": d_size,
         }
         print(f"  [Uploaded] {digest_filename} ({d_size} bytes)")
+        print(f"  [Readable] {DRIVE_READABLE_SUBFOLDER}/{digest_txt_filename}")
 
-    # Step 3: Upload the manifest LAST so the phone never reads an incomplete upload
+    # Step 3: Upload manifest LAST so the phone never reads an incomplete upload
     manifest_filename = f"manifest_{run_id}.json"
     manifest_local_path = os.path.join(local_date_dir, manifest_filename)
     manifest_data = {
@@ -870,12 +1056,15 @@ def deliver_session_to_drive(
         "created_at": now.isoformat(timespec="seconds"),
         "mode": mode,
         "language": language,
+        "readable_folder": DRIVE_READABLE_SUBFOLDER,
         "digest": manifest_digest,
         "articles": manifest_articles,
     }
 
     write_json_atomic_local(manifest_local_path, manifest_data)
-    upload_or_update_json_on_drive(service, date_folder_id, manifest_filename, manifest_local_path)
+    upload_or_update_file_on_drive(
+        service, date_folder_id, manifest_filename, manifest_local_path, mimetype="application/json"
+    )
     print(f"  [COMMITTED] {manifest_filename} -> {DRIVE_ROOT_FOLDER}/{date_str}/")
     print("=" * 65 + "\n")
 
