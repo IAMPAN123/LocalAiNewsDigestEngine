@@ -1617,11 +1617,6 @@ def main():
             print("\nNo new articles collected (all were duplicates or inaccessible).")
             continue
 
-        if choice == "1":
-            run_individual_mode(articles, language, word_limits)
-        else:
-            run_full_day_digest_mode(articles, language, word_limits)
-
     conn.close()
 
 if __name__ == "__main__":
