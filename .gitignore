@@ -8,4 +8,4 @@ credentials.json
 auth_state.json
 drive_sync_staging
 sync_staging
-ki.env
+.env
