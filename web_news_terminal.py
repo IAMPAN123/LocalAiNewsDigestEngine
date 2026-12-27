@@ -22,7 +22,16 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 import requests
 import time
 import getpass
+import argparse
+import logging
+import math
+import subprocess
+import sys
+import tempfile
+from dotenv import load_dotenv
 
+# Load Firebase credentials from local .env file
+load_dotenv()
 
 # Ensure UTF-8 printing works on Windows terminals (for Chinese/Malay)
 if hasattr(sys.stdout, "reconfigure"):
@@ -46,8 +55,9 @@ TFIDF_CLUSTER_THRESHOLD = 0.75
 
 VALID_TREATMENTS = ("summarize", "clean_only", "keep_separate")
 
-FIREBASE_PROJECT_ID = "landstoragesystem"
-FIREBASE_WEB_API_KEY = "AIzaSyCN1F_fJXE9bWbnmHIEZ1cH83CsbMKJSAg"
+FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "").strip()
+FIREBASE_WEB_API_KEY = os.getenv("FIREBASE_WEB_API_KEY", "").strip()
+
 FIREBASE_SESSION_FILE = "firebase_session.json"
 LOCAL_SYNC_STAGING_DIR = "sync_staging"
 READABLE_SUBFOLDER = "Readable"
@@ -55,6 +65,14 @@ SCHEMA_VERSION = "1.0"
 
 RELAY_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycby-Q4SxIQj2jq67B4Qdh8h0tRg12NsBYMvxQ7U4zH7tj_j3VBTWvWvoR-sI3o61IHWDJQ/exec"
 RELAY_APP_SECRET = "change-this-to-a-random-secret-key"
+
+LOCK_FILE = "pipeline.lock"
+SCHEDULER_LOG_FILE = "scheduler.log"
+TASK_COLLECT_NAME = "LocalAINews_AutoCollect"
+TASK_DIGEST_NAME = "LocalAINews_AutoDigest"
+EMBED_MODEL = "bge-m3"
+OLLAMA_BASE_URL = "http://localhost:11434"
+INCREMENTAL_MERGE_MAX_DIST = 0.38  # Cosine distance cutoff before LLM verification gate
 
 WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -178,6 +196,33 @@ def init_db():
             url_hash TEXT PRIMARY KEY,
             content_hash TEXT,
             title TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS daily_articles (
+            date TEXT NOT NULL,
+            article_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            title TEXT,
+            source_name TEXT,
+            pub_date TEXT,
+            treatment TEXT,
+            content TEXT,
+            status TEXT NOT NULL DEFAULT 'scraped',
+            detail_level TEXT DEFAULT 'normal',
+            filter_reason TEXT DEFAULT '',
+            summary TEXT DEFAULT '',
+            created_at TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (date, article_id)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS daily_digests (
+            date TEXT PRIMARY KEY,
+            language TEXT,
+            digest_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         )
     """)
     conn.commit()
@@ -779,10 +824,9 @@ def firebase_sign_in_or_register() -> dict:
     print(f"  Signed in as {session['email']}")
     return session
 
-def get_valid_firebase_session() -> dict:
-    # Returns a valid session, refreshing silently if expired or prompting login if missing
-    if "PASTE_YOUR" in FIREBASE_PROJECT_ID or "PASTE_YOUR" in FIREBASE_WEB_API_KEY:
-        raise ValueError("Set FIREBASE_PROJECT_ID and FIREBASE_WEB_API_KEY in CONFIGURATION first.")
+def get_valid_firebase_session(interactive: bool = True) -> dict:
+    if not FIREBASE_PROJECT_ID or not FIREBASE_WEB_API_KEY:
+        raise ValueError("Missing FIREBASE_PROJECT_ID or FIREBASE_WEB_API_KEY in your .env file.")
 
     session = load_firebase_session()
     if session:
@@ -791,8 +835,13 @@ def get_valid_firebase_session() -> dict:
         refreshed = refresh_firebase_id_token(session)
         if refreshed:
             return refreshed
+        if not interactive:
+            raise RuntimeError("Saved Firebase session expired. Sign in via Option 6.")
         print("  Saved Firebase session expired. Please sign in again.")
 
+    if not interactive:
+        raise RuntimeError("Not signed in to Firebase. Sign in via Option 6 for unattended sync.")
+    
     return firebase_sign_in_or_register()
 
 def firebase_sign_out():
@@ -829,9 +878,8 @@ def manage_firebase_account_menu():
         if sub == "4" or not sub:
             break
         elif sub == "1":
-            if "PASTE_YOUR" in FIREBASE_PROJECT_ID or "PASTE_YOUR" in FIREBASE_WEB_API_KEY:
-                print("\n  Set FIREBASE_PROJECT_ID and FIREBASE_WEB_API_KEY in CONFIGURATION first.")
-                continue
+            if not FIREBASE_PROJECT_ID or not FIREBASE_WEB_API_KEY:
+                raise ValueError("Missing FIREBASE_PROJECT_ID or FIREBASE_WEB_API_KEY in your .env file.")
             try:
                 firebase_sign_in_or_register()
             except Exception as e:
@@ -918,6 +966,7 @@ def deliver_session_to_firebase(
     language: str,
     processed_articles: list[dict],
     digest_payload: dict | None = None,
+    interactive: bool = True,
 ):
     # Saves local JSON + readable .txt files, then uploads articles first, digest second,
     # and the atomic manifest LAST to Cloud Firestore.
@@ -925,7 +974,15 @@ def deliver_session_to_firebase(
     owner_uid = session["uid"]
     owner_email = session["email"]
     id_token = session["id_token"]
-    allowed_emails = prompt_shared_emails(cfg, owner_email)
+    if interactive:
+        allowed_emails = prompt_shared_emails(cfg, owner_email)
+    else:
+        saved_shared = [
+            e.strip().lower()
+            for e in cfg.get("preferences", {}).get("shared_emails", [])
+            if "@" in e
+        ]
+        allowed_emails = list(dict.fromkeys([owner_email.lower()] + saved_shared))
 
     now = datetime.now()
     date_str = now.strftime("%Y-%m-%d")
@@ -1355,6 +1412,14 @@ def get_default_config() -> dict:
             },
             "shared_emails": [],
         },
+        "schedule": {
+            "enabled": False,
+            "collect_mode": "interval",     # "interval" (every N hours) or "times" (specific HH:MM list)
+            "collect_interval_hours": 2,    # Default: every 2 hours
+            "collect_times": ["00:30", "06:00", "17:00"],
+            "digest_times": ["23:59"],
+            "auto_sync_firebase": True,
+        },
         "interest_rules": [
             {
                 "id": 1,
@@ -1662,6 +1727,766 @@ def manage_interests_menu():
         elif cmd == "b":
             break
 
+# =====================================================================
+# SCHEDULER LOGGING, OVERLAP LOCK & WINDOWS TASK SCHEDULER MANAGER
+# =====================================================================
+def get_scheduler_logger() -> logging.Logger:
+    logger = logging.getLogger("local_ai_news_scheduler")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        fh = logging.FileHandler(SCHEDULER_LOG_FILE, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(fh)
+    return logger
+
+def log_info(msg: str):
+    print(msg)
+    get_scheduler_logger().info(msg)
+
+def is_pid_running_windows(pid: int) -> bool:
+    # Checks whether a PID from an existing lockfile is still active on Windows
+    try:
+        res = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return str(pid) in res.stdout
+    except Exception:
+        return False
+
+class PipelineLock:
+    # Atomic lockfile preventing overlapping scheduled or manual pipeline runs
+    def __init__(self, task_name: str, lock_path: str = LOCK_FILE):
+        self.task_name = task_name
+        self.lock_path = lock_path
+        self.acquired = False
+
+    def __enter__(self) -> bool:
+        for _ in range(2):
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                payload = {
+                    "pid": os.getpid(),
+                    "task": self.task_name,
+                    "started_at": datetime.now().isoformat(timespec="seconds"),
+                }
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+                self.acquired = True
+                return True
+            except FileExistsError:
+                # Inspect existing lock to see if the process is still alive or crashed
+                try:
+                    with open(self.lock_path, "r", encoding="utf-8") as f:
+                        existing = json.load(f)
+                    old_pid = int(existing.get("pid", -1))
+                    if old_pid > 0 and is_pid_running_windows(old_pid):
+                        log_info(
+                            f"[SKIP] Another run ('{existing.get('task')}', PID {old_pid}) "
+                            f"is already in progress. Avoiding overlap."
+                        )
+                        return False
+                except Exception:
+                    pass
+                # Stale lock from an interrupted/crashed run: remove and retry once
+                try:
+                    os.remove(self.lock_path)
+                    log_info("[LOCK] Cleared stale lockfile from a previous interrupted run.")
+                except OSError:
+                    return False
+        return False
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.acquired and os.path.exists(self.lock_path):
+            try:
+                os.remove(self.lock_path)
+            except OSError:
+                pass
+
+def parse_hhmm_list(raw: str) -> list[str]:
+    # Parses comma-separated 24-hour times like "00:30, 06:00, 17:00"
+    valid = []
+    for item in raw.split(","):
+        token = item.strip()
+        if re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", token):
+            valid.append(token)
+    return sorted(set(valid))
+
+def build_task_scheduler_xml(
+    description: str,
+    cli_flag: str,
+    mode: str,
+    interval_hours: int = 2,
+    times: list[str] | None = None,
+) -> str:
+    # Builds Windows Task Scheduler XML with catch-up on wake (StartWhenAvailable)
+    # and overlap protection (MultipleInstancesPolicy=IgnoreNew).
+    python_exe = sys.executable
+    script_path = os.path.abspath(__file__)
+    work_dir = os.path.dirname(script_path)
+    today_date = datetime.now().strftime("%Y-%m-%d")
+
+    triggers_xml = []
+    if mode == "interval":
+        hours = max(1, min(23, int(interval_hours)))
+        triggers_xml.append(f"""    <CalendarTrigger>
+      <Repetition>
+        <Interval>PT{hours}H</Interval>
+        <Duration>P1D</Duration>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>{today_date}T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>""")
+    else:
+        for hhmm in (times or ["08:00"]):
+            triggers_xml.append(f"""    <CalendarTrigger>
+      <StartBoundary>{today_date}T{hhmm}:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>""")
+
+    joined_triggers = "\n".join(triggers_xml)
+
+    # Escape XML entities in paths
+    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+    <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+    <RegistrationInfo>
+        <Description>{esc(description)}</Description>
+    </RegistrationInfo>
+    <Triggers>
+    {joined_triggers}
+    </Triggers>
+    <Principals>
+        <Principal id="Author">
+        <LogonType>InteractiveToken</LogonType>
+        <RunLevel>LeastPrivilege</RunLevel>
+        </Principal>
+    </Principals>
+    <Settings>
+        <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+        <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+        <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+        <AllowHardTerminate>true</AllowHardTerminate>
+        <StartWhenAvailable>true</StartWhenAvailable>
+        <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>
+        <IdleSettings>
+        <StopOnIdleEnd>false</StopOnIdleEnd>
+        <RestartOnIdle>false</RestartOnIdle>
+        </IdleSettings>
+        <AllowStartOnDemand>true</AllowStartOnDemand>
+        <Enabled>true</Enabled>
+        <Hidden>false</Hidden>
+        <RunOnlyIfIdle>false</RunOnlyIfIdle>
+        <WakeToRun>false</WakeToRun>
+        <ExecutionTimeLimit>PT2H</ExecutionTimeLimit>
+        <Priority>7</Priority>
+    </Settings>
+    <Actions Context="Author">
+        <Exec>
+        <Command>{esc(python_exe)}</Command>
+        <Arguments>"{esc(script_path)}" {cli_flag}</Arguments>
+        <WorkingDirectory>{esc(work_dir)}</WorkingDirectory>
+        </Exec>
+    </Actions>
+    </Task>
+    """
+
+def register_windows_task(task_name: str, xml_content: str):
+    # Imports the XML definition into Windows Task Scheduler (overwrites if existing)
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", delete=False, encoding="utf-16") as tf:
+        tf.write(xml_content)
+        xml_path = tf.name
+    try:
+        res = subprocess.run(
+            ["schtasks", "/Create", "/TN", task_name, "/XML", xml_path, "/F"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or res.stdout.strip())
+    finally:
+        if os.path.exists(xml_path):
+            os.remove(xml_path)
+
+def delete_windows_task(task_name: str):
+    subprocess.run(
+        ["schtasks", "/Delete", "/TN", task_name, "/F"],
+        capture_output=True,
+        text=True,
+    )
+
+def apply_windows_schedules(cfg: dict):
+    # Registers both AutoCollect and AutoDigest tasks based on user_config.json
+    sched = cfg.setdefault("schedule", get_default_config()["schedule"])
+
+    collect_xml = build_task_scheduler_xml(
+        description="Local AI News Aggregator - Automatic Article Collection",
+        cli_flag="--auto-collect",
+        mode=sched.get("collect_mode", "interval"),
+        interval_hours=sched.get("collect_interval_hours", 2),
+        times=sched.get("collect_times", ["00:30", "06:00", "17:00"]),
+    )
+    register_windows_task(TASK_COLLECT_NAME, collect_xml)
+
+    digest_times = sched.get("digest_times") or ["08:00", "19:00"]
+    digest_xml = build_task_scheduler_xml(
+        description="Local AI News Aggregator - Incremental Daily Digest",
+        cli_flag="--auto-digest",
+        mode="times",
+        times=digest_times,
+    )
+    register_windows_task(TASK_DIGEST_NAME, digest_xml)
+
+    sched["enabled"] = True
+    save_user_config(cfg)
+    log_info(f"[SCHEDULER] Registered '{TASK_COLLECT_NAME}' and '{TASK_DIGEST_NAME}' in Windows Task Scheduler.")
+
+# =====================================================================
+# RESUMABLE COLLECTION & INCREMENTAL DAILY DIGEST PIPELINE
+# =====================================================================
+def get_text_embedding_bge(text: str) -> list[float] | None:
+    # Gets a multilingual bge-m3 embedding from local Ollama
+    try:
+        resp = requests.post(
+            f"{OLLAMA_BASE_URL}/api/embeddings",
+            json={"model": EMBED_MODEL, "prompt": text[:1200]},
+            timeout=60,
+        )
+        if resp.status_code == 200:
+            emb = resp.json().get("embedding")
+            if emb:
+                return emb
+    except Exception:
+        pass
+    return None
+
+def cosine_distance(v1: list[float], v2: list[float]) -> float:
+    dot = sum(a * b for a, b in zip(v1, v2))
+    n1 = math.sqrt(sum(a * a for a in v1))
+    n2 = math.sqrt(sum(b * b for b in v2))
+    if n1 == 0 or n2 == 0:
+        return 1.0
+    return 1.0 - (dot / (n1 * n2))
+
+def average_embeddings(existing_emb: list[float], existing_count: int, new_emb: list[float]) -> list[float]:
+    total = existing_count + 1
+    return [(e * existing_count + n) / total for e, n in zip(existing_emb, new_emb)]
+
+def verify_cluster_merge_llm(cluster_summary: str, new_article: dict) -> bool:
+    # LLM verification gate preventing false merges into an existing daily cluster
+    prompt = (
+        "Decide if the NEW ARTICLE reports on the SAME specific news event or story "
+        "as the EXISTING CLUSTER SUMMARY.\n"
+        f"EXISTING CLUSTER SUMMARY:\n{cluster_summary[:800]}\n\n"
+        f"NEW ARTICLE TITLE: {new_article['title']}\n"
+        f"NEW ARTICLE LEAD: {new_article['content'][:600]}\n\n"
+        "Respond ONLY with YES or NO."
+    )
+    try:
+        resp = requests.post(
+            f"{OLLAMA_BASE_URL}/api/generate",
+            json={"model": LOCAL_MODEL, "prompt": prompt, "stream": False},
+            timeout=60,
+        )
+        if resp.status_code == 200:
+            answer = resp.json().get("response", "").strip().upper()
+            return answer.startswith("YES")
+    except Exception:
+        pass
+    return False
+
+def save_scraped_article_checkpoint(conn, date_str: str, art: dict):
+    # Persists a newly scraped article immediately so interruptions lose nothing
+    art_id = art.get("article_id") or make_article_id(art["url"])
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO daily_articles
+        (date, article_id, url, title, source_name, pub_date, treatment, content, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'scraped', ?, ?)
+        """,
+        (
+            date_str,
+            art_id,
+            art["url"],
+            art["title"],
+            art["source_name"],
+            art.get("pub_date", date_str),
+            art["treatment"],
+            art["content"],
+            now_iso,
+            now_iso,
+        ),
+    )
+    conn.commit()
+
+def evaluate_pending_scraped_articles(conn, date_str: str, rules: list[dict]) -> int:
+    # Evaluates ONLY rows still in status='scraped' and commits each decision immediately
+    cur = conn.cursor()
+    rows = cur.execute(
+        """
+        SELECT article_id, title, content, treatment
+        FROM daily_articles
+        WHERE date = ? AND status = 'scraped'
+        """,
+        (date_str,),
+    ).fetchall()
+
+    evaluated = 0
+    for art_id, title, content, treatment in rows:
+        if rules:
+            dec = evaluate_article_rules(title, content, rules)
+            action = dec.get("action", "normal")
+            reason = dec.get("reason", "")
+        else:
+            action = "normal"
+            reason = "No active rules"
+
+        new_status = "skipped" if action == "skip" else "ready"
+        detail = action if action in ("brief", "normal", "detailed") else "normal"
+
+        conn.execute(
+            """
+            UPDATE daily_articles
+            SET status = ?, detail_level = ?, filter_reason = ?, updated_at = ?
+            WHERE date = ? AND article_id = ?
+            """,
+            (new_status, detail, reason, datetime.now().isoformat(timespec="seconds"), date_str, art_id),
+        )
+        conn.commit()
+        evaluated += 1
+        log_info(f"  [Rule Check] {art_id} -> {new_status.upper()} ({detail}): {title[:55]}")
+    return evaluated
+
+def load_daily_digest_state(conn, date_str: str, language: str) -> dict:
+    row = conn.execute(
+        "SELECT digest_json FROM daily_digests WHERE date = ?",
+        (date_str,),
+    ).fetchone()
+    if row:
+        return json.loads(row[0])
+    return {
+        "date": date_str,
+        "language": language,
+        "clusters": [],
+        "clean_only_ids": [],
+        "keep_separate_ids": [],
+    }
+
+def save_daily_digest_state(conn, date_str: str, language: str, digest_state: dict):
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT INTO daily_digests (date, language, digest_json, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(date) DO UPDATE SET
+            language = excluded.language,
+            digest_json = excluded.digest_json,
+            updated_at = excluded.updated_at
+        """,
+        (date_str, language, json.dumps(digest_state, ensure_ascii=False), now_iso),
+    )
+    conn.commit()
+
+def mark_articles_digested(conn, date_str: str, updates: list[tuple[str, str]]):
+    # updates = [(article_id, summary_text), ...]
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    for art_id, summary_text in updates:
+        conn.execute(
+            """
+            UPDATE daily_articles
+            SET status = 'digested', summary = ?, updated_at = ?
+            WHERE date = ? AND article_id = ?
+            """,
+            (summary_text, now_iso, date_str, art_id),
+        )
+    conn.commit()
+
+def run_resumable_collection(conn):
+    # Automated/manual collection phase: scrapes one source at a time and checkpoints each article
+    with PipelineLock("auto_collect") as locked:
+        if not locked:
+            return
+
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        sources = load_sources()
+        if not sources:
+            log_info("[COLLECT] No news sources configured. Skipping.")
+            return
+
+        cfg = load_user_config()
+        rules = cfg.get("interest_rules", [])
+
+        log_info(f"[COLLECT] Starting collection for {date_str} across {len(sources)} source(s)...")
+        total_saved = 0
+
+        # Scrape one source at a time so an interruption mid-run never loses prior sources
+        for src in sources:
+            try:
+                found = collect_articles_from_sources(conn, [src], headless=False)
+                for art in found:
+                    save_scraped_article_checkpoint(conn, date_str, art)
+                    total_saved += 1
+            except Exception as e:
+                log_info(f"[COLLECT] Source '{src.get('name', src.get('url'))}' error: {e}")
+
+        # Resume/complete rule evaluation for all 'scraped' articles from today
+        evaluated = evaluate_pending_scraped_articles(conn, date_str, rules)
+        log_info(f"[COLLECT] Complete. Newly scraped: {total_saved} | Rule-evaluated: {evaluated}")
+
+def run_incremental_daily_digest(conn, interactive: bool = False):
+    # Updates today's digest incrementally using only newly collected ('ready') articles.
+    # Commits after every cluster so interrupted runs resume without reprocessing completed items.
+    with PipelineLock("auto_digest") as locked:
+        if not locked:
+            return
+
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        cfg = load_user_config()
+        language = cfg["preferences"]["language"]
+        word_limits = cfg["preferences"]["word_limits"]
+        rules = cfg.get("interest_rules", [])
+
+        # Finish any leftover scraped articles that were interrupted before rule evaluation
+        evaluate_pending_scraped_articles(conn, date_str, rules)
+
+        rows = conn.execute(
+            """
+            SELECT article_id, url, title, source_name, pub_date, treatment, content, detail_level
+            FROM daily_articles
+            WHERE date = ? AND status = 'ready'
+            ORDER BY created_at ASC
+            """,
+            (date_str,),
+        ).fetchall()
+
+        if not rows:
+            log_info(f"[DIGEST] No new unprocessed articles for {date_str}. Digest is already up to date.")
+            return
+
+        pending_articles = [
+            {
+                "article_id": r[0],
+                "url": r[1],
+                "title": r[2],
+                "source_name": r[3],
+                "pub_date": r[4],
+                "treatment": r[5],
+                "content": r[6],
+                "detail_level": r[7] or "normal",
+                "summary": "",
+            }
+            for r in rows
+        ]
+
+        digest_state = load_daily_digest_state(conn, date_str, language)
+        existing_clusters = digest_state["clusters"]
+        log_info(
+            f"[DIGEST] Incremental update for {date_str}: {len(pending_articles)} new article(s), "
+            f"{len(existing_clusters)} existing cluster(s)."
+        )
+
+        # 1. Attach new clean_only and keep_separate articles immediately (no LLM needed)
+        clean_only_new = [a for a in pending_articles if a["treatment"] == "clean_only"]
+        keep_sep_new = [a for a in pending_articles if a["treatment"] == "keep_separate"]
+
+        if clean_only_new or keep_sep_new:
+            for a in clean_only_new:
+                if a["article_id"] not in digest_state["clean_only_ids"]:
+                    digest_state["clean_only_ids"].append(a["article_id"])
+            for a in keep_sep_new:
+                if a["article_id"] not in digest_state["keep_separate_ids"]:
+                    digest_state["keep_separate_ids"].append(a["article_id"])
+            save_daily_digest_state(conn, date_str, language, digest_state)
+            mark_articles_digested(
+                conn,
+                date_str,
+                [(a["article_id"], "") for a in (clean_only_new + keep_sep_new)],
+            )
+
+        # 2. Incrementally merge or cluster new 'summarize' articles
+        to_summarize = [a for a in pending_articles if a["treatment"] == "summarize"]
+        unmatched_new = []
+        detail_rank = {"brief": 1, "normal": 2, "detailed": 3}
+
+        for art in to_summarize:
+            lead_text = f"{art['title']}\n{art['content'][:800]}"
+            art_emb = get_text_embedding_bge(lead_text)
+            art["_embedding"] = art_emb
+
+            matched_cluster = None
+            if art_emb and existing_clusters:
+                best_dist = 999.0
+                best_cluster = None
+                for cl in existing_clusters:
+                    c_emb = cl.get("centroid_embedding")
+                    if not c_emb:
+                        continue
+                    dist = cosine_distance(art_emb, c_emb)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_cluster = cl
+
+                if best_cluster and best_dist <= INCREMENTAL_MERGE_MAX_DIST:
+                    if verify_cluster_merge_llm(best_cluster["consolidated_summary"], art):
+                        matched_cluster = best_cluster
+
+            if matched_cluster is not None:
+                # Incrementally update ONLY this matching cluster
+                old_rank = detail_rank.get(matched_cluster.get("detail_level", "normal"), 2)
+                new_rank = detail_rank.get(art["detail_level"], 2)
+                cluster_detail = art["detail_level"] if new_rank > old_rank else matched_cluster["detail_level"]
+                target_words = word_limits.get(cluster_detail, word_limits["normal"])
+
+                merged_input = (
+                    f"EXISTING CONSOLIDATED SUMMARY:\n{matched_cluster['consolidated_summary']}\n\n"
+                    f"NEW UPDATE ARTICLE:\nSOURCE: {art['source_name']}\n"
+                    f"TITLE: {art['title']}\nCONTENT:\n{art['content']}"
+                )
+                updated_summary = summarize_hierarchical(
+                    merged_input,
+                    language=language,
+                    max_words=target_words,
+                    is_cluster=True,
+                )
+
+                prev_count = len(matched_cluster["source_articles"])
+                matched_cluster["detail_level"] = cluster_detail
+                matched_cluster["consolidated_summary"] = updated_summary
+                matched_cluster["source_articles"].append({
+                    "article_id": art["article_id"],
+                    "filename": f"art_{art['article_id']}.json",
+                    "source_name": art["source_name"],
+                    "title": art["title"],
+                    "url": art["url"],
+                })
+                if art_emb and matched_cluster.get("centroid_embedding"):
+                    matched_cluster["centroid_embedding"] = average_embeddings(
+                        matched_cluster["centroid_embedding"], prev_count, art_emb
+                    )
+
+                # Checkpoint immediately so this merge is never redone if interrupted
+                save_daily_digest_state(conn, date_str, language, digest_state)
+                mark_articles_digested(conn, date_str, [(art["article_id"], updated_summary)])
+                log_info(
+                    f"  [Merged] Added '{art['title'][:50]}' into existing Cluster {matched_cluster['cluster_id']}."
+                )
+            else:
+                unmatched_new.append(art)
+
+        # 3. Cluster & summarize only the remaining unmatched new articles (checkpointing per cluster)
+        if unmatched_new:
+            next_cid = max((c["cluster_id"] for c in existing_clusters), default=0) + 1
+            new_clusters = run_clustering_with_evaluation(unmatched_new)
+
+            for _, group in new_clusters.items():
+                levels = [a.get("detail_level", "normal") for a in group]
+                cluster_detail = (
+                    "detailed" if "detailed" in levels
+                    else "normal" if "normal" in levels
+                    else "brief"
+                )
+                target_words = word_limits.get(cluster_detail, word_limits["normal"])
+
+                combined_text = "\n\n".join(
+                    f"SOURCE: {a['source_name']}\nTITLE: {a['title']}\nCONTENT:\n{a['content']}"
+                    for a in group
+                )
+                summary = summarize_hierarchical(
+                    combined_text,
+                    language=language,
+                    max_words=target_words,
+                    is_cluster=(len(group) > 1),
+                )
+
+                # Compute centroid embedding for future same-day incremental merges
+                valid_embs = [a["_embedding"] for a in group if a.get("_embedding")]
+                centroid = None
+                if valid_embs:
+                    dims = len(valid_embs[0])
+                    centroid = [sum(e[i] for e in valid_embs) / len(valid_embs) for i in range(dims)]
+
+                existing_clusters.append({
+                    "cluster_id": next_cid,
+                    "detail_level": cluster_detail,
+                    "consolidated_summary": summary,
+                    "centroid_embedding": centroid,
+                    "source_articles": [
+                        {
+                            "article_id": a["article_id"],
+                            "filename": f"art_{a['article_id']}.json",
+                            "source_name": a["source_name"],
+                            "title": a["title"],
+                            "url": a["url"],
+                        }
+                        for a in group
+                    ],
+                })
+
+                # Checkpoint immediately after finishing each new cluster
+                save_daily_digest_state(conn, date_str, language, digest_state)
+                mark_articles_digested(conn, date_str, [(a["article_id"], summary) for a in group])
+                log_info(f"  [New Cluster {next_cid}] Summarized {len(group)} article(s).")
+                next_cid += 1
+
+        # 4. Build full day's clean payload (without internal embedding vectors) and sync to Firebase
+        all_digested_rows = conn.execute(
+            """
+            SELECT article_id, url, title, source_name, pub_date, treatment, content, detail_level, summary
+            FROM daily_articles
+            WHERE date = ? AND status = 'digested'
+            ORDER BY created_at ASC
+            """,
+            (date_str,),
+        ).fetchall()
+
+        all_digested_articles = [
+            {
+                "article_id": r[0],
+                "url": r[1],
+                "title": r[2],
+                "source_name": r[3],
+                "pub_date": r[4],
+                "treatment": r[5],
+                "content": r[6],
+                "detail_level": r[7] or "normal",
+                "summary": r[8] or "",
+            }
+            for r in all_digested_rows
+        ]
+
+        clean_clusters = [
+            {k: v for k, v in c.items() if k != "centroid_embedding"}
+            for c in digest_state["clusters"]
+        ]
+        digest_payload = {
+            "clusters": clean_clusters,
+            "clean_only_ids": digest_state["clean_only_ids"],
+            "keep_separate_ids": digest_state["keep_separate_ids"],
+        }
+
+        if cfg.get("schedule", {}).get("auto_sync_firebase", True):
+            try:
+                deliver_session_to_firebase(
+                    cfg=cfg,
+                    mode="full_day_digest",
+                    language=language,
+                    processed_articles=all_digested_articles,
+                    digest_payload=digest_payload,
+                    interactive=interactive,
+                )
+            except Exception as e:
+                log_info(f"[DIGEST] Firebase sync skipped/failed (local digest saved): {e}")
+
+        log_info(f"[DIGEST] Incremental daily digest updated ({len(clean_clusters)} total cluster(s)).")
+
+def manage_schedule_menu(conn):
+    while True:
+        cfg = load_user_config()
+        sched = cfg.setdefault("schedule", get_default_config()["schedule"])
+
+        c_mode = sched.get("collect_mode", "interval")
+        c_desc = (
+            f"Every {sched.get('collect_interval_hours', 2)} hour(s)"
+            if c_mode == "interval"
+            else ", ".join(sched.get("collect_times", []))
+        )
+        d_desc = ", ".join(sched.get("digest_times", ["08:00", "19:00"]))
+
+        print("\n" + "=" * 65)
+        print(" AUTOMATIC & SCHEDULED GENERATION (WINDOWS TASK SCHEDULER)")
+        print("=" * 65)
+        print(f"  Status              : {'ENABLED' if sched.get('enabled') else 'DISABLED'}")
+        print(f"  Collection Schedule : {c_desc}")
+        print(f"  Digest Schedule     : {d_desc}")
+        print(f"  Auto-Sync Firebase  : {'ON' if sched.get('auto_sync_firebase', True) else 'OFF'}")
+        print("-" * 65)
+        print("  1. Set Collection Schedule (every N hours OR custom times)")
+        print("  2. Set Daily Digest Schedule (one or multiple times per day)")
+        print("  3. Enable / Update Tasks in Windows Task Scheduler")
+        print("  4. Disable / Remove Scheduled Tasks")
+        print("  5. Manual Run: Collect Articles Now (Resumable)")
+        print("  6. Manual Run: Update Today's Digest Incrementally Now")
+        print("  7. Manual Run: Collect + Incremental Digest Now")
+        print("  8. View Task Status & Recent Scheduler Log")
+        print("  9. Back to Main Menu")
+
+        sub = input("\nSelect an option (1-9): ").strip()
+
+        if sub == "9" or not sub:
+            break
+        elif sub == "1":
+            print("\n  Collection Frequency:")
+            print("    a) Every N hours (default: every 2 hours)")
+            print("    b) Specific times of day (e.g. 00:30, 06:00, 17:00)")
+            kind = input("  Choose (a/b): ").strip().lower()
+            if kind == "a":
+                raw_h = input("  Run every how many hours (1-23, default 2): ").strip()
+                hours = int(raw_h) if raw_h.isdigit() and 1 <= int(raw_h) <= 23 else 2
+                sched["collect_mode"] = "interval"
+                sched["collect_interval_hours"] = hours
+                save_user_config(cfg)
+                print(f"  Saved: collect every {hours} hour(s). Choose Option 3 to apply to Windows.")
+            elif kind == "b":
+                raw_t = input("  Enter 24h times separated by commas (e.g. 00:30, 06:00, 17:00): ").strip()
+                parsed = parse_hhmm_list(raw_t)
+                if not parsed:
+                    print("  No valid HH:MM times entered.")
+                else:
+                    sched["collect_mode"] = "times"
+                    sched["collect_times"] = parsed
+                    save_user_config(cfg)
+                    print(f"  Saved: collect at {', '.join(parsed)}. Choose Option 3 to apply to Windows.")
+        elif sub == "2":
+            raw_d = input("  Enter 24h digest time(s) separated by commas (e.g. 08:00, 19:00): ").strip()
+            parsed = parse_hhmm_list(raw_d)
+            if not parsed:
+                print("  No valid HH:MM times entered.")
+            else:
+                sched["digest_times"] = parsed
+                save_user_config(cfg)
+                print(f"  Saved: digest at {', '.join(parsed)}. Choose Option 3 to apply to Windows.")
+        elif sub == "3":
+            try:
+                apply_windows_schedules(cfg)
+                print("  Windows Task Scheduler tasks registered with wake catch-up enabled.")
+            except Exception as e:
+                print(f"  Failed to register Windows tasks: {e}")
+        elif sub == "4":
+            delete_windows_task(TASK_COLLECT_NAME)
+            delete_windows_task(TASK_DIGEST_NAME)
+            sched["enabled"] = False
+            save_user_config(cfg)
+            print("  Removed scheduled tasks from Windows Task Scheduler.")
+        elif sub == "5":
+            run_resumable_collection(conn)
+        elif sub == "6":
+            run_incremental_daily_digest(conn, interactive=True)
+        elif sub == "7":
+            run_resumable_collection(conn)
+            run_incremental_daily_digest(conn, interactive=True)
+        elif sub == "8":
+            for tname in (TASK_COLLECT_NAME, TASK_DIGEST_NAME):
+                res = subprocess.run(
+                    ["schtasks", "/Query", "/TN", tname, "/FO", "LIST"],
+                    capture_output=True,
+                    text=True,
+                )
+                print(f"\n--- {tname} ---")
+                print(res.stdout.strip() if res.returncode == 0 else "  Not registered.")
+            if os.path.exists(SCHEDULER_LOG_FILE):
+                print("\n--- Recent Scheduler Log ---")
+                with open(SCHEDULER_LOG_FILE, "r", encoding="utf-8") as lf:
+                    print("".join(lf.readlines()[-15:]))
 
 # =====================================================================
 # MAIN CLI LOOP
@@ -1681,10 +2506,11 @@ def main():
         print("4. Log in to a subscription site (save cookies)")
         print("5. Manage Topics, Interest Rules & Portable Backups")
         print("6. Manage Firebase Account (Sign In / Sign Out / Shared Emails)")
-        print("7. Exit")
-        choice = input("\nSelect an option (1-7): ").strip()
+        print("7. Manage Automatic Schedule & Manual Runs (Windows Task Scheduler)")
+        print("8. Exit")
+        choice = input("\nSelect an option (1-8): ").strip()
 
-        if choice == "7":
+        if choice == "8":
             break
         elif choice == "3":
             manage_sources_menu()
@@ -1699,6 +2525,9 @@ def main():
             continue
         elif choice == "6":
             manage_firebase_account_menu()
+            continue
+        elif choice == "7":
+            manage_schedule_menu(conn)
             continue
         elif choice not in ("1", "2"):
             continue
@@ -1756,4 +2585,20 @@ def main():
     conn.close()
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Local AI News Aggregator & Scheduler")
+    parser.add_argument("--auto-collect", action="store_true", help="Run unattended resumable article collection")
+    parser.add_argument("--auto-digest", action="store_true", help="Run unattended incremental daily digest")
+    parser.add_argument("--auto-all", action="store_true", help="Run collection followed by incremental digest")
+    args = parser.parse_args()
+
+    if args.auto_collect or args.auto_digest or args.auto_all:
+        db_conn = init_db()
+        try:
+            if args.auto_collect or args.auto_all:
+                run_resumable_collection(db_conn)
+            if args.auto_digest or args.auto_all:
+                run_incremental_daily_digest(db_conn, interactive=False)
+        finally:
+            db_conn.close()
+    else:
+        main()
