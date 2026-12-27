@@ -795,6 +795,63 @@ def get_valid_firebase_session() -> dict:
 
     return firebase_sign_in_or_register()
 
+def firebase_sign_out():
+    # Removes the local Firebase session file to sign the current user out
+    if os.path.exists(FIREBASE_SESSION_FILE):
+        os.remove(FIREBASE_SESSION_FILE)
+        print("  Signed out of Firebase account.")
+    else:
+        print("  No active Firebase session found.")
+
+def manage_firebase_account_menu():
+    # Submenu for signing in, switching accounts, signing out, and editing shared emails
+    while True:
+        session = load_firebase_session()
+        cfg = load_user_config()
+        shared = cfg.get("preferences", {}).get("shared_emails", [])
+
+        print("\n" + "=" * 65)
+        print(" FIREBASE ACCOUNT & CLOUD SYNC SETTINGS")
+        print("=" * 65)
+        if session and session.get("email"):
+            print(f"  Status        : Signed in as {session['email']}")
+        else:
+            print("  Status        : Not signed in")
+        print(f"  Shared Emails : {', '.join(shared) if shared else 'None'}")
+        print("-" * 65)
+        print("  1. Sign in / Create account (or Switch account)")
+        print("  2. Manage additional shared emails")
+        print("  3. Sign out")
+        print("  4. Back to Main Menu")
+
+        sub = input("\nSelect an option (1-4): ").strip()
+
+        if sub == "4" or not sub:
+            break
+        elif sub == "1":
+            if "PASTE_YOUR" in FIREBASE_PROJECT_ID or "PASTE_YOUR" in FIREBASE_WEB_API_KEY:
+                print("\n  Set FIREBASE_PROJECT_ID and FIREBASE_WEB_API_KEY in CONFIGURATION first.")
+                continue
+            try:
+                firebase_sign_in_or_register()
+            except Exception as e:
+                print(f"\n  {e}")
+        elif sub == "2":
+            owner_email = session["email"] if (session and session.get("email")) else ""
+            if owner_email:
+                prompt_shared_emails(cfg, owner_email)
+            else:
+                raw = input("Enter additional email(s) separated by commas (or 'clear'): ").strip()
+                if raw.lower() == "clear":
+                    cfg.setdefault("preferences", {})["shared_emails"] = []
+                else:
+                    emails = [e.strip().lower() for e in raw.split(",") if "@" in e]
+                    cfg.setdefault("preferences", {})["shared_emails"] = list(dict.fromkeys(emails))
+                save_user_config(cfg)
+                print("  Shared emails updated.")
+        elif sub == "3":
+            firebase_sign_out()
+
 def prompt_shared_emails(cfg: dict, owner_email: str) -> list[str]:
     # Lets the user keep or update additional emails allowed to read this run
     prefs = cfg.setdefault("preferences", {})
@@ -1612,6 +1669,9 @@ def manage_interests_menu():
 def main():
     conn = init_db()
     while True:
+        fb_session = load_firebase_session()
+        fb_status = fb_session["email"] if (fb_session and fb_session.get("email")) else "Not signed in"
+
         print("\n" + "=" * 65)
         print(" LOCAL AI NEWS SCRAPER, CLUSTERER & DIGEST GENERATOR")
         print("=" * 65)
@@ -1620,10 +1680,11 @@ def main():
         print("3. Manage News Sources & Treatments (Summarize / Clean / Separate)")
         print("4. Log in to a subscription site (save cookies)")
         print("5. Manage Topics, Interest Rules & Portable Backups")
-        print("6. Exit")
-        choice = input("\nSelect an option (1-6): ").strip()
+        print("6. Manage Firebase Account (Sign In / Sign Out / Shared Emails)")
+        print("7. Exit")
+        choice = input("\nSelect an option (1-7): ").strip()
 
-        if choice == "6":
+        if choice == "7":
             break
         elif choice == "3":
             manage_sources_menu()
@@ -1635,6 +1696,9 @@ def main():
             continue
         elif choice == "5":
             manage_interests_menu()
+            continue
+        elif choice == "6":
+            manage_firebase_account_menu()
             continue
         elif choice not in ("1", "2"):
             continue
@@ -1650,7 +1714,7 @@ def main():
         rules = cfg["interest_rules"]
 
         print(f"\nCollecting articles from {len(sources)} source(s)...")
-        articles = collect_articles_from_sources(conn, sources, headless=headless_mode)
+        articles = collect_articles_from_sources(conn, sources, headless=False)
 
         if not articles:
             print("\nNo new articles collected (all were duplicates or inaccessible).")
