@@ -19,11 +19,9 @@ from bs4 import BeautifulSoup
 import trafilatura
 from openai import OpenAI
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
+import requests
+import time
+import getpass
 
 
 # Ensure UTF-8 printing works on Windows terminals (for Chinese/Malay)
@@ -48,13 +46,15 @@ TFIDF_CLUSTER_THRESHOLD = 0.75
 
 VALID_TREATMENTS = ("summarize", "clean_only", "keep_separate")
 
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
-DRIVE_CREDENTIALS_FILE = "credentials.json"
-DRIVE_TOKEN_FILE = "token.json"
-DRIVE_ROOT_FOLDER = "LocalAI_News_Sync"
-LOCAL_SYNC_STAGING_DIR = "drive_sync_staging"
+FIREBASE_PROJECT_ID = "landstoragesystem"
+FIREBASE_WEB_API_KEY = "AIzaSyCN1F_fJXE9bWbnmHIEZ1cH83CsbMKJSAg"
+FIREBASE_SESSION_FILE = "firebase_session.json"
+LOCAL_SYNC_STAGING_DIR = "sync_staging"
+READABLE_SUBFOLDER = "Readable"
 SCHEMA_VERSION = "1.0"
-DRIVE_READABLE_SUBFOLDER = "Readable"
+
+RELAY_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycby-Q4SxIQj2jq67B4Qdh8h0tRg12NsBYMvxQ7U4zH7tj_j3VBTWvWvoR-sI3o61IHWDJQ/exec"
+RELAY_APP_SECRET = "change-this-to-a-random-secret-key"
 
 WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
@@ -702,54 +702,305 @@ def get_summary_preferences() -> tuple[str, int]:
     return language, max_words
 
 # =====================================================================
-# LAPTOP-TO-PHONE DELIVERY VIA GOOGLE DRIVE (SYNC-SAFE WITH MANIFEST)
+# FIREBASE AUTHENTICATION & FIRESTORE DELIVERY (REST API)
 # =====================================================================
-def get_drive_service():
-    # Authenticates with Google Drive via OAuth2 and caches token.json locally
-    creds = None
-    if os.path.exists(DRIVE_TOKEN_FILE):
-        creds = Credentials.from_authorized_user_file(DRIVE_TOKEN_FILE, DRIVE_SCOPES)
+def load_firebase_session() -> dict | None:
+    # Loads saved Firebase auth session (email, uid, id_token, refresh_token, expires_at)
+    if not os.path.exists(FIREBASE_SESSION_FILE):
+        return None
+    try:
+        with open(FIREBASE_SESSION_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
 
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
-            if not os.path.exists(DRIVE_CREDENTIALS_FILE):
-                raise FileNotFoundError(
-                    f"Missing '{DRIVE_CREDENTIALS_FILE}'. Download OAuth Desktop credentials from Google Cloud Console."
-                )
-            flow = InstalledAppFlow.from_client_secrets_file(DRIVE_CREDENTIALS_FILE, DRIVE_SCOPES)
-            creds = flow.run_local_server(port=0)
-        with open(DRIVE_TOKEN_FILE, "w", encoding="utf-8") as token:
-            token.write(creds.to_json())
+def save_firebase_session(session: dict):
+    # Saves Firebase session locally (kept separate from portable user_config.json)
+    with open(FIREBASE_SESSION_FILE, "w", encoding="utf-8") as f:
+        json.dump(session, f, indent=2)
 
-    return build("drive", "v3", credentials=creds)
+def refresh_firebase_id_token(session: dict) -> dict | None:
+    # Exchanges a long-lived refresh token for a fresh 1-hour Firebase ID token
+    refresh_token = session.get("refresh_token")
+    if not refresh_token:
+        return None
 
-def get_or_create_drive_folder(service, folder_name: str, parent_id: str | None = None) -> str:
-    # Finds an existing non-trashed Drive folder by name (inside parent_id) or creates it
-    safe_name = folder_name.replace("'", "\\'")
-    query = (
-        f"name = '{safe_name}' and "
-        f"mimeType = 'application/vnd.google-apps.folder' and "
-        f"trashed = false"
+    url = f"https://securetoken.googleapis.com/v1/token?key={FIREBASE_WEB_API_KEY}"
+    resp = requests.post(
+        url,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data={"grant_type": "refresh_token", "refresh_token": refresh_token},
+        timeout=30,
     )
-    if parent_id:
-        query += f" and '{parent_id}' in parents"
+    if resp.status_code != 200:
+        return None
 
-    results = service.files().list(q=query, spaces="drive", fields="files(id, name)").execute()
-    files = results.get("files", [])
-    if files:
-        return files[0]["id"]
+    data = resp.json()
+    session["id_token"] = data["id_token"]
+    session["refresh_token"] = data.get("refresh_token", refresh_token)
+    session["uid"] = data.get("user_id", session.get("uid"))
+    session["expires_at"] = time.time() + int(data.get("expires_in", 3600)) - 120
+    save_firebase_session(session)
+    return session
 
-    metadata = {
-        "name": folder_name,
-        "mimeType": "application/vnd.google-apps.folder",
+def firebase_sign_in_or_register() -> dict:
+    # Prompts the user for email and password; signs in or creates a new account
+    print("\n" + "=" * 65)
+    print(" FIREBASE ACCOUNT SIGN-IN")
+    print("=" * 65)
+    print("1. Sign in with existing email")
+    print("2. Create a new account with email")
+    action = input("Select (1 or 2, default 1): ").strip()
+    is_signup = (action == "2")
+
+    email = input("Email address: ").strip().lower()
+    password = getpass.getpass("Password (min 6 chars): ").strip()
+
+    endpoint = "accounts:signUp" if is_signup else "accounts:signInWithPassword"
+    url = f"https://identitytoolkit.googleapis.com/v1/{endpoint}?key={FIREBASE_WEB_API_KEY}"
+    resp = requests.post(
+        url,
+        json={"email": email, "password": password, "returnSecureToken": True},
+        timeout=30,
+    )
+    data = resp.json()
+    if resp.status_code != 200:
+        err_msg = data.get("error", {}).get("message", resp.text)
+        raise RuntimeError(f"Firebase authentication failed: {err_msg}")
+
+    session = {
+        "uid": data["localId"],
+        "email": data["email"].lower(),
+        "id_token": data["idToken"],
+        "refresh_token": data["refreshToken"],
+        "expires_at": time.time() + int(data.get("expiresIn", 3600)) - 120,
     }
-    if parent_id:
-        metadata["parents"] = [parent_id]
+    save_firebase_session(session)
+    print(f"  Signed in as {session['email']}")
+    return session
 
-    folder = service.files().create(body=metadata, fields="id").execute()
-    return folder["id"]
+def get_valid_firebase_session() -> dict:
+    # Returns a valid session, refreshing silently if expired or prompting login if missing
+    if "PASTE_YOUR" in FIREBASE_PROJECT_ID or "PASTE_YOUR" in FIREBASE_WEB_API_KEY:
+        raise ValueError("Set FIREBASE_PROJECT_ID and FIREBASE_WEB_API_KEY in CONFIGURATION first.")
+
+    session = load_firebase_session()
+    if session:
+        if time.time() < session.get("expires_at", 0):
+            return session
+        refreshed = refresh_firebase_id_token(session)
+        if refreshed:
+            return refreshed
+        print("  Saved Firebase session expired. Please sign in again.")
+
+    return firebase_sign_in_or_register()
+
+def prompt_shared_emails(cfg: dict, owner_email: str) -> list[str]:
+    # Lets the user keep or update additional emails allowed to read this run
+    prefs = cfg.setdefault("preferences", {})
+    saved = [e.strip().lower() for e in prefs.get("shared_emails", []) if "@" in e]
+
+    print(f"Signed-in account: {owner_email}")
+    if saved:
+        print(f"Additional shared email(s): {', '.join(saved)}")
+        extra = input("Press ENTER to keep, type extra email(s) to add, 'clear' to remove, or 'edit' to replace: ").strip()
+    else:
+        extra = input("Enter any additional email(s) to share with (comma-separated, or ENTER for none): ").strip()
+
+    if extra.lower() == "clear":
+        saved = []
+    elif extra.lower() == "edit":
+        raw = input("Enter additional email(s) separated by commas: ").strip()
+        saved = [e.strip().lower() for e in raw.split(",") if "@" in e]
+    elif extra:
+        added = [e.strip().lower() for e in extra.split(",") if "@" in e]
+        saved = list(dict.fromkeys(saved + added))
+
+    # Remove duplicates and omit owner_email from the extra list (it is always added below)
+    saved = [e for e in dict.fromkeys(saved) if e != owner_email.lower()]
+    prefs["shared_emails"] = saved
+    save_user_config(cfg)
+    return list(dict.fromkeys([owner_email.lower()] + saved))
+
+def to_firestore_value(val) -> dict:
+    # Recursively converts a Python value into Firestore REST API typed JSON format
+    if val is None:
+        return {"nullValue": None}
+    if isinstance(val, bool):
+        return {"booleanValue": val}
+    if isinstance(val, int):
+        return {"integerValue": str(val)}
+    if isinstance(val, float):
+        return {"doubleValue": val}
+    if isinstance(val, str):
+        return {"stringValue": val}
+    if isinstance(val, list):
+        return {"arrayValue": {"values": [to_firestore_value(v) for v in val]}}
+    if isinstance(val, dict):
+        return {"mapValue": {"fields": {str(k): to_firestore_value(v) for k, v in val.items()}}}
+    return {"stringValue": str(val)}
+
+def firestore_upsert_document(id_token: str, collection: str, doc_id: str, data: dict):
+    # Creates or replaces a Firestore document at /collection/doc_id using the user's ID token
+    url = (
+        f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}"
+        f"/databases/(default)/documents/{collection}/{doc_id}"
+    )
+    body = {"fields": {str(k): to_firestore_value(v) for k, v in data.items()}}
+    headers = {
+        "Authorization": f"Bearer {id_token}",
+        "Content-Type": "application/json",
+    }
+    resp = requests.patch(url, headers=headers, json=body, timeout=30)
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Firestore write failed ({collection}/{doc_id}): {resp.status_code} {resp.text}")
+
+def deliver_session_to_firebase(
+    cfg: dict,
+    mode: str,
+    language: str,
+    processed_articles: list[dict],
+    digest_payload: dict | None = None,
+):
+    # Saves local JSON + readable .txt files, then uploads articles first, digest second,
+    # and the atomic manifest LAST to Cloud Firestore.
+    session = get_valid_firebase_session()
+    owner_uid = session["uid"]
+    owner_email = session["email"]
+    id_token = session["id_token"]
+    allowed_emails = prompt_shared_emails(cfg, owner_email)
+
+    now = datetime.now()
+    date_str = now.strftime("%Y-%m-%d")
+    run_id = now.strftime("%Y%m%d_%H%M%S")
+
+    local_date_dir = os.path.join(LOCAL_SYNC_STAGING_DIR, date_str)
+    local_readable_dir = os.path.join(local_date_dir, READABLE_SUBFOLDER)
+    os.makedirs(local_readable_dir, exist_ok=True)
+
+    print("\n" + "=" * 65)
+    print(f" FIREBASE CLOUD DELIVERY (Date: {date_str} | Run: {run_id})")
+    print("=" * 65)
+
+    manifest_articles = []
+    article_by_id: dict[str, dict] = {}
+    used_readable_names: set[str] = set()
+
+    # Step 1: Write local copies and upload individual articles to Firestore
+    for art in processed_articles:
+        art_id = art.get("article_id") or make_article_id(art["url"])
+        article_by_id[art_id] = art
+        article_doc_id = f"{owner_uid}_{date_str}_{art_id}"
+
+        article_doc = {
+            "schema_version": SCHEMA_VERSION,
+            "owner_uid": owner_uid,
+            "owner_email": owner_email,
+            "allowed_emails": allowed_emails,
+            "date": date_str,
+            "run_id": run_id,
+            "article_id": art_id,
+            "title": art["title"],
+            "source_name": art["source_name"],
+            "url": art["url"],
+            "pub_date": art.get("pub_date", date_str),
+            "treatment": art["treatment"],
+            "detail_level": art.get("detail_level", "normal"),
+            "language": language,
+            "has_summary": bool(art.get("summary")),
+            "summary": art.get("summary") or "",
+            "full_text": art["content"],
+        }
+
+        local_json_path = os.path.join(local_date_dir, f"art_{art_id}.json")
+        sha256_hex, size_bytes = write_json_atomic_local(local_json_path, article_doc)
+
+        # Keep human-readable .txt copy locally on PC
+        readable_filename = sanitize_filename(art["title"])
+        if readable_filename.lower() in used_readable_names:
+            readable_filename = f"{readable_filename[:-4]}_{art_id}.txt"
+        used_readable_names.add(readable_filename.lower())
+        write_text_atomic_local(
+            os.path.join(local_readable_dir, readable_filename),
+            format_readable_article_txt(art, date_str, language),
+        )
+
+        firestore_upsert_document(id_token, "articles", article_doc_id, article_doc)
+        manifest_articles.append({
+            "article_id": art_id,
+            "doc_id": article_doc_id,
+            "title": art["title"],
+            "source_name": art["source_name"],
+            "treatment": art["treatment"],
+            "has_summary": bool(art.get("summary")),
+            "sha256": sha256_hex,
+            "size_bytes": size_bytes,
+        })
+        print(f"  [Uploaded Article] articles/{article_doc_id}")
+
+    # Step 2: Upload digest document if running in full-day digest mode
+    manifest_digest = None
+    if digest_payload is not None:
+        digest_doc_id = f"{owner_uid}_{run_id}"
+        digest_doc = {
+            "schema_version": SCHEMA_VERSION,
+            "owner_uid": owner_uid,
+            "owner_email": owner_email,
+            "allowed_emails": allowed_emails,
+            "run_id": run_id,
+            "date": date_str,
+            "language": language,
+            "clusters": digest_payload.get("clusters", []),
+            "clean_only_ids": digest_payload.get("clean_only_ids", []),
+            "keep_separate_ids": digest_payload.get("keep_separate_ids", []),
+        }
+
+        d_sha256, d_size = write_json_atomic_local(
+            os.path.join(local_date_dir, f"digest_{run_id}.json"),
+            digest_doc,
+        )
+        write_text_atomic_local(
+            os.path.join(local_readable_dir, f"Daily_Digest_{run_id}.txt"),
+            format_readable_digest_txt(digest_payload, article_by_id, date_str, run_id, language),
+        )
+
+        firestore_upsert_document(id_token, "digests", digest_doc_id, digest_doc)
+        manifest_digest = {
+            "doc_id": digest_doc_id,
+            "cluster_count": len(digest_doc["clusters"]),
+            "clean_only_count": len(digest_doc["clean_only_ids"]),
+            "keep_separate_count": len(digest_doc["keep_separate_ids"]),
+            "sha256": d_sha256,
+            "size_bytes": d_size,
+        }
+        print(f"  [Uploaded Digest]  digests/{digest_doc_id}")
+
+    # Step 3: Upload manifest LAST so the Android app never reads an incomplete run
+    manifest_doc_id = f"{owner_uid}_{run_id}"
+    manifest_doc = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "complete",
+        "owner_uid": owner_uid,
+        "owner_email": owner_email,
+        "allowed_emails": allowed_emails,
+        "run_id": run_id,
+        "date": date_str,
+        "created_at": now.isoformat(timespec="seconds"),
+        "mode": mode,
+        "language": language,
+        "digest": manifest_digest,
+        "articles": manifest_articles,
+    }
+    write_json_atomic_local(
+        os.path.join(local_date_dir, f"manifest_{run_id}.json"),
+        manifest_doc,
+    )
+    firestore_upsert_document(id_token, "manifests", manifest_doc_id, manifest_doc)
+    print(f"  [COMMITTED]        manifests/{manifest_doc_id}")
+    print(f"  [Accessible To]    {', '.join(allowed_emails)}")
+    print(f"  [Local Readable]   {local_readable_dir}")
+    print("=" * 65 + "\n")
+
 
 def write_json_atomic_local(filepath: str, data: dict) -> tuple[str, int]:
     # Writes JSON via a temporary .tmp file and renames atomically; returns (sha256, size_bytes)
@@ -778,28 +1029,6 @@ def write_text_atomic_local(filepath: str, content: str) -> tuple[str, int]:
         f.write(raw_bytes)
     os.replace(tmp_path, filepath)
     return hashlib.sha256(raw_bytes).hexdigest(), len(raw_bytes)
-
-def upload_or_update_file_on_drive(
-    service,
-    parent_folder_id: str,
-    filename: str,
-    local_path: str,
-    mimetype: str = "application/json",
-) -> str:
-    # Uploads a file to Drive (or updates it in place if the same name exists in parent_folder_id)
-    safe_name = filename.replace("\\", "\\\\").replace("'", "\\'")
-    query = f"name = '{safe_name}' and '{parent_folder_id}' in parents and trashed = false"
-    existing = service.files().list(q=query, spaces="drive", fields="files(id)").execute().get("files", [])
-
-    media = MediaFileUpload(local_path, mimetype=mimetype, resumable=True)
-    if existing:
-        file_id = existing[0]["id"]
-        service.files().update(fileId=file_id, media_body=media).execute()
-        return file_id
-
-    metadata = {"name": filename, "parents": [parent_folder_id]}
-    created = service.files().create(body=metadata, media_body=media, fields="id").execute()
-    return created["id"]
 
 def make_article_id(url: str) -> str:
     # Generates a deterministic 8-character article ID from the normalized URL
@@ -919,155 +1148,6 @@ def format_readable_digest_txt(
             ])
 
     return "\n".join(lines) + "\n"
-
-def deliver_session_to_drive(
-    mode: str,
-    language: str,
-    processed_articles: list[dict],
-    digest_payload: dict | None = None,
-):
-    # Stages JSON sync files and human-readable .txt copies locally,
-    # then uploads content files FIRST and the manifest LAST to Google Drive.
-    now = datetime.now()
-    date_str = now.strftime("%Y-%m-%d")
-    run_id = now.strftime("%Y%m%d_%H%M%S")
-
-    local_date_dir = os.path.join(LOCAL_SYNC_STAGING_DIR, date_str)
-    local_readable_dir = os.path.join(local_date_dir, DRIVE_READABLE_SUBFOLDER)
-    os.makedirs(local_readable_dir, exist_ok=True)
-
-    print("\n" + "=" * 65)
-    print(f" GOOGLE DRIVE DELIVERY ({DRIVE_ROOT_FOLDER}/{date_str}/)")
-    print("=" * 65)
-    print("Connecting to Google Drive...")
-    service = get_drive_service()
-    root_folder_id = get_or_create_drive_folder(service, DRIVE_ROOT_FOLDER)
-    date_folder_id = get_or_create_drive_folder(service, date_str, parent_id=root_folder_id)
-    readable_folder_id = get_or_create_drive_folder(
-        service,
-        DRIVE_READABLE_SUBFOLDER,
-        parent_id=date_folder_id,
-    )
-
-    manifest_articles = []
-    article_by_id: dict[str, dict] = {}
-    used_readable_names: set[str] = set()
-
-    # Step 1: Write and upload each article's JSON sync file and human-readable .txt copy
-    for art in processed_articles:
-        art_id = art.get("article_id") or make_article_id(art["url"])
-        article_by_id[art_id] = art
-
-        # 1a. Machine-readable JSON (for Android app sync)
-        filename = f"art_{art_id}.json"
-        local_path = os.path.join(local_date_dir, filename)
-        article_file_data = {
-            "schema_version": SCHEMA_VERSION,
-            "article_id": art_id,
-            "title": art["title"],
-            "source_name": art["source_name"],
-            "url": art["url"],
-            "pub_date": art.get("pub_date", date_str),
-            "treatment": art["treatment"],
-            "detail_level": art.get("detail_level", "normal"),
-            "language": language,
-            "has_summary": bool(art.get("summary")),
-            "summary": art.get("summary") or "",
-            "full_text": art["content"],
-        }
-        sha256_hex, size_bytes = write_json_atomic_local(local_path, article_file_data)
-        upload_or_update_file_on_drive(
-            service, date_folder_id, filename, local_path, mimetype="application/json"
-        )
-
-        # 1b. Human-readable .txt (for manual reading in Google Drive)
-        readable_filename = sanitize_filename(art["title"])
-        if readable_filename.lower() in used_readable_names:
-            stem = readable_filename[:-4]
-            readable_filename = f"{stem}_{art_id}.txt"
-        used_readable_names.add(readable_filename.lower())
-
-        readable_local_path = os.path.join(local_readable_dir, readable_filename)
-        readable_content = format_readable_article_txt(art, date_str, language)
-        write_text_atomic_local(readable_local_path, readable_content)
-        upload_or_update_file_on_drive(
-            service, readable_folder_id, readable_filename, readable_local_path, mimetype="text/plain"
-        )
-
-        manifest_articles.append({
-            "article_id": art_id,
-            "filename": filename,
-            "readable_filename": f"{DRIVE_READABLE_SUBFOLDER}/{readable_filename}",
-            "title": art["title"],
-            "source_name": art["source_name"],
-            "treatment": art["treatment"],
-            "has_summary": bool(art.get("summary")),
-            "sha256": sha256_hex,
-            "size_bytes": size_bytes,
-        })
-        print(f"  [Uploaded] {filename} ({size_bytes} bytes)")
-        print(f"  [Readable] {DRIVE_READABLE_SUBFOLDER}/{readable_filename}")
-
-    # Step 2: If in full-day digest mode, upload both digest JSON and readable digest .txt
-    manifest_digest = None
-    if digest_payload is not None:
-        digest_filename = f"digest_{run_id}.json"
-        digest_local_path = os.path.join(local_date_dir, digest_filename)
-        digest_payload["schema_version"] = SCHEMA_VERSION
-        digest_payload["run_id"] = run_id
-        digest_payload["date"] = date_str
-        digest_payload["language"] = language
-
-        d_sha256, d_size = write_json_atomic_local(digest_local_path, digest_payload)
-        upload_or_update_file_on_drive(
-            service, date_folder_id, digest_filename, digest_local_path, mimetype="application/json"
-        )
-
-        digest_txt_filename = f"Daily_Digest_{run_id}.txt"
-        digest_txt_local_path = os.path.join(local_readable_dir, digest_txt_filename)
-        digest_txt_content = format_readable_digest_txt(
-            digest_payload, article_by_id, date_str, run_id, language
-        )
-        write_text_atomic_local(digest_txt_local_path, digest_txt_content)
-        upload_or_update_file_on_drive(
-            service, readable_folder_id, digest_txt_filename, digest_txt_local_path, mimetype="text/plain"
-        )
-
-        manifest_digest = {
-            "filename": digest_filename,
-            "readable_filename": f"{DRIVE_READABLE_SUBFOLDER}/{digest_txt_filename}",
-            "cluster_count": len(digest_payload.get("clusters", [])),
-            "clean_only_count": len(digest_payload.get("clean_only_ids", [])),
-            "keep_separate_count": len(digest_payload.get("keep_separate_ids", [])),
-            "sha256": d_sha256,
-            "size_bytes": d_size,
-        }
-        print(f"  [Uploaded] {digest_filename} ({d_size} bytes)")
-        print(f"  [Readable] {DRIVE_READABLE_SUBFOLDER}/{digest_txt_filename}")
-
-    # Step 3: Upload manifest LAST so the phone never reads an incomplete upload
-    manifest_filename = f"manifest_{run_id}.json"
-    manifest_local_path = os.path.join(local_date_dir, manifest_filename)
-    manifest_data = {
-        "schema_version": SCHEMA_VERSION,
-        "status": "complete",
-        "run_id": run_id,
-        "date": date_str,
-        "created_at": now.isoformat(timespec="seconds"),
-        "mode": mode,
-        "language": language,
-        "readable_folder": DRIVE_READABLE_SUBFOLDER,
-        "digest": manifest_digest,
-        "articles": manifest_articles,
-    }
-
-    write_json_atomic_local(manifest_local_path, manifest_data)
-    upload_or_update_file_on_drive(
-        service, date_folder_id, manifest_filename, manifest_local_path, mimetype="application/json"
-    )
-    print(f"  [COMMITTED] {manifest_filename} -> {DRIVE_ROOT_FOLDER}/{date_str}/")
-    print("=" * 65 + "\n")
-
 
 # =====================================================================
 # TWO PROCESSING MODES
@@ -1216,6 +1296,7 @@ def get_default_config() -> dict:
                 "normal": 100,
                 "detailed": 180,
             },
+            "shared_emails": [],
         },
         "interest_rules": [
             {
@@ -1563,9 +1644,6 @@ def main():
             print("\nNo sources configured yet. Please add at least one source first (Option 3).")
             continue
 
-        vis = input("Use visible browser? (y/N - choose 'y' for NYT/strict sites): ").strip().lower()
-        headless_mode = (vis != "y")
-
         cfg = load_user_config()
         language = cfg["preferences"]["language"]
         word_limits = cfg["preferences"]["word_limits"]
@@ -1588,30 +1666,24 @@ def main():
 
         if choice == "1":
             processed = run_individual_mode(kept_articles, language, word_limits)
-            upload_choice = input("Upload results and manifest to Google Drive? (Y/n): ").strip().lower()
-            if upload_choice != "n":
-                try:
-                    deliver_session_to_drive(
-                        mode="individual",
-                        language=language,
-                        processed_articles=processed,
-                        digest_payload=None,
-                    )
-                except Exception as e:
-                    print(f"Google Drive delivery failed: {e}")
+            digest_payload = None
+            mode_name = "individual"
         else:
             processed, digest_payload = run_full_day_digest_mode(kept_articles, language, word_limits)
-            upload_choice = input("Upload digest, articles, and manifest to Google Drive? (Y/n): ").strip().lower()
-            if upload_choice != "n":
-                try:
-                    deliver_session_to_drive(
-                        mode="full_day_digest",
-                        language=language,
-                        processed_articles=processed,
-                        digest_payload=digest_payload,
-                    )
-                except Exception as e:
-                    print(f"Google Drive delivery failed: {e}")
+            mode_name = "full_day_digest"
+
+        upload_choice = input("Sync results to Firebase cloud? (Y/n): ").strip().lower()
+        if upload_choice != "n":
+            try:
+                deliver_session_to_firebase(
+                    cfg=cfg,
+                    mode=mode_name,
+                    language=language,
+                    processed_articles=processed,
+                    digest_payload=digest_payload,
+                )
+            except Exception as e:
+                print(f"Firebase delivery failed: {e}")
 
         if not articles:
             print("\nNo new articles collected (all were duplicates or inaccessible).")
