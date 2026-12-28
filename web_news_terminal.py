@@ -31,7 +31,8 @@ import tempfile
 from dotenv import load_dotenv
 
 # Load Firebase credentials from local .env file
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 # Ensure UTF-8 printing works on Windows terminals (for Chinese/Malay)
 if hasattr(sys.stdout, "reconfigure"):
